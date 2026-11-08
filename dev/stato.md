@@ -11,6 +11,12 @@ Questo è il riferimento operativo per avanzamento, prossimo incremento e decisi
 
 L'elaborazione applicativa è minima: `process_check` registra il codice a livello debug. I log JSON su stdout consentono di seguire il messaggio tramite gli identificativi. Non sono ancora configurati tracing, upstream HTTP, Redis, retry applicativi, DLQ, Elasticsearch o Grafana. L'API OpenTelemetry presente fra le dipendenze transitive di FastAPI non costituisce un'instrumentazione del servizio.
 
+## CI di base prima del passo 2
+
+Predisposto il [workflow GitHub Actions](../.github/workflows/ci.yml) per il repository `carlo-cento/python-observability-lab`: test unitari, Ruff, formattazione, docstring e build del pacchetto in un job; test di integrazione con RabbitMQ reale in un secondo job. L'ambiente usa Python 3.13 e `uv 0.13.7`, con dipendenze dal lockfile. Il broker usa la stessa configurazione Compose del laboratorio.
+
+Il workflow è configurato per push a `main`, pull request e avvio manuale. Prima del passo 2 resta da pubblicarlo e verificare il primo esito di entrambi i job su GitHub. È un anticipo della CI prevista al passo 8; il [collaudo completo dei container](sviluppo.md#collaudo-dei-servizi-in-container) resta locale e il prossimo incremento applicativo non cambia.
+
 ## Prossimo incremento: passo 2
 
 Obiettivo: una **trace unica tra richiesta HTTP, pubblicazione AMQP e consumo nel worker**, con OpenTelemetry SDK, Collector e Jaeger con storage in memoria.
@@ -52,12 +58,11 @@ L'interpretazione dei tempi e il passaggio successivo all'instrumentazione autom
 | Passo 5 | Forma delle chiavi e TTL della cache, motivati dall'esercizio |
 | Passo 6 | Errori da riprovare, numero di tentativi e attese; idempotenza su `message_id` come esercizio facoltativo |
 | Passo 7 | Trasporto dei log: provare OTLP diretto e verificare i campi strutturati; valutare raccolta del JSON se serve |
-| Prima della CI | Piattaforma e collocazione del repository remoto |
 | Solo se utile agli esercizi | Endpoint per recuperare i risultati |
 
 ## Registro dei collaudi applicativi
 
-Gli esiti seguenti sono conservati dalla documentazione precedente. Descrivono prove eseguite nelle date indicate; non attestano lo stato attuale dei processi Docker. I [comandi di verifica](sviluppo.md#test-e-collaudo) sono mantenuti separatamente.
+Il registro distingue gli esiti conservati dalla documentazione precedente dai nuovi collaudi eseguiti. Ogni voce descrive le prove nella data indicata; non garantisce lo stato dei processi Docker in un momento successivo. I [comandi di verifica](sviluppo.md#test-e-collaudo) sono mantenuti separatamente.
 
 ### 6 ottobre 2026
 
@@ -74,3 +79,27 @@ Riportati come superati: installazione con lockfile, **33 test unitari, 5 test d
 | Docker | Desktop `4.98.0`, Engine `29.9.2`, Compose `5.6.1` |
 
 Avvio con i valori predefiniti, senza creare `.env`. Al termine di quel collaudo API, RabbitMQ e worker erano avviati.
+
+### 8 novembre 2026 — nuovo collaudo e Python gestito da uv
+
+Eseguita una nuova verifica completa dell'ambiente. Creata `.venv` con le **36 dipendenze del lockfile**, incluso il gruppo `dev`. Installato Python `3.13.17` nel profilo utente tramite `uv` e riallineata `.venv` a questo interprete: l'ambiente non dipende più dal Python presente nella cartella di un altro progetto. Non sono stati aggiunti comandi Python globali né modificate registrazioni Windows.
+
+Superati, anche dopo il riallineamento dell'interprete:
+
+- **33 test unitari e 5 test di integrazione** con RabbitMQ reale.
+- Ruff, controllo della formattazione e pydocstyle sui sorgenti, test e script.
+- Build del pacchetto: wheel e archivio sorgente in `dist/`.
+
+Validate la configurazione Compose e la build dell'immagine. Superate tutte le prove di `scripts/verify_step1.py`: flusso HTTP fino all'ack, persistenza dopo riavvio e ricreazione di RabbitMQ con lo stesso volume, `503` entro il timeout, riconnessione senza riavviare API e worker, arresto con codice `0` e successivo riavvio.
+
+Versioni confermate: Python locale `3.13.17`, `uv 0.13.7`, Python nei container `3.13.16`, `uv 0.8.23` nella build Docker, Docker Desktop `4.98.0`, Engine `29.9.2` e Compose `5.6.1`.
+
+Alla verifica finale API e worker erano avviati e RabbitMQ era healthy. `/docs` sulla porta `8000` e la console sulla porta `15672` rispondevano **HTTP 200**; la coda `lab.checks.worker` aveva zero messaggi pronti, zero messaggi senza ack e un consumer. Usati i valori predefiniti senza creare `.env`; conservato il volume esistente.
+
+### 8 novembre 2026 — predisposizione della CI GitHub Actions
+
+Eseguite in locale su Windows, con Python `3.13.17` e `uv 0.13.7`, le verifiche usate dalla CI: `uv sync --locked`, **33 test unitari e 5 test di integrazione** con RabbitMQ reale, Ruff, formattazione, pydocstyle, build di wheel e archivio sorgente e validazione della configurazione Compose. Tutte superate. Il workflow è stato validato anche con `actionlint 1.7.12`.
+
+Pytest ha segnalato un avviso di accesso negato alla propria cache locale nella sandbox, senza fallimenti dei test. La build ha richiesto accesso alla rete per il backend `uv_build==0.8.23`; il download è poi riuscito. Non è stato ripetuto il collaudo completo `verify_step1.py`: il suo ultimo esito rimane quello della voce precedente.
+
+Questi sono esiti locali: alla data della verifica il workflow era predisposto nel checkout, con pubblicazione e prima esecuzione su GitHub ancora da verificare. Allineati anche roadmap e glossario, controllati i 131 collegamenti locali della documentazione e rivalidato il workflow con actionlint. I test applicativi non sono stati ripetuti durante questa revisione della documentazione.

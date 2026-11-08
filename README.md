@@ -18,6 +18,7 @@ flowchart LR
 - Il worker valida il messaggio, esegue un handler minimo e invia l'ack.
 - Sono implementati log JSON, persistenza dei messaggi in attesa, riconnessione e arresto controllato.
 - Sono disponibili test unitari, test di integrazione, lint e un collaudo dei container.
+- È predisposta una [CI GitHub Actions](dev/sviluppo.md#ci-su-github) per test, controlli di qualità e build; il primo esito su GitHub resta da verificare.
 
 L'handler oggi registra soltanto il codice: la consultazione HTTP e la cache saranno aggiunte nei passi successivi. Il **prossimo incremento è il passo 2**, con OpenTelemetry, Collector, Jaeger e propagazione manuale del contesto AMQP.
 

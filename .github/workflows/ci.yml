@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Test unitari e qualità
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Installa uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.7"
+          enable-cache: true
+          cache-suffix: ${{ github.job }}
+
+      - name: Installa Python da .python-version
+        run: uv python install
+
+      - name: Installa le dipendenze dal lockfile
+        run: uv sync --locked
+
+      - name: Lint
+        run: uv run --locked ruff check .
+
+      - name: Formattazione
+        run: uv run --locked ruff format --check .
+
+      - name: Docstring
+        run: uv run --locked pydocstyle --convention=google src tests scripts
+
+      - name: Test unitari
+        run: uv run --locked pytest
+
+      - name: Build del pacchetto
+        run: uv build
+
+  integration:
+    name: Integrazione RabbitMQ
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Installa uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.7"
+          enable-cache: true
+          cache-suffix: ${{ github.job }}
+
+      - name: Installa Python da .python-version
+        run: uv python install
+
+      - name: Installa le dipendenze dal lockfile
+        run: uv sync --locked
+
+      - name: Valida Compose
+        run: docker compose config --quiet
+
+      - name: Avvia RabbitMQ e attendi l'healthcheck
+        run: docker compose up -d --wait --wait-timeout 120 rabbitmq
+
+      - name: Test di integrazione
+        run: uv run --locked pytest -m integration
+
+      - name: Log del broker in caso di errore
+        if: failure()
+        run: docker compose logs --no-color rabbitmq
+
+      # Il runner è temporaneo: questo volume non contiene dati del laboratorio locale.
+      - name: Rimuovi le risorse del runner
+        if: always()
+        run: docker compose down --volumes

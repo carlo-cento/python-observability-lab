@@ -450,9 +450,9 @@ Il lint cerca problemi e violazioni delle regole del codice senza eseguire il fl
 
 Una docstring documenta un modulo, una classe o una funzione nel codice Python. PEP 257 ne descrive le convenzioni generali; `pydocstyle` verifica quelle configurate. Il progetto usa lo stile Google, con sezioni come `Args`, `Returns` e `Raises` quando utili.
 
-### CI (Continuous Integration) — prevista, passo 8
+### CI (Continuous Integration)
 
-Esecuzione automatica di controlli quando si integrano modifiche al repository. Il piano prevede test, lint e build; piattaforma e repository remoto restano da scegliere.
+Esecuzione automatica di controlli quando si integrano modifiche al repository. Il progetto ha predisposto una [CI GitHub Actions](../dev/sviluppo.md#ci-su-github) per test unitari, controlli di qualità, build del pacchetto e test di integrazione con RabbitMQ reale. È stata anticipata rispetto al passo 8; lo [stato dello sviluppo](../dev/stato.md#ci-di-base-prima-del-passo-2) distingue le verifiche locali già superate dalla prima esecuzione su GitHub ancora da verificare.
 
 ## Distinzioni da ricordare
 

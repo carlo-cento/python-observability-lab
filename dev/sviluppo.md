@@ -16,6 +16,24 @@ uv sync --locked
 
 Il comando crea `.venv`, installa il pacchetto in modalità editable e include il gruppo `dev` con pytest, Ruff e pydocstyle. Non serve attivare manualmente l'ambiente. `--locked` impedisce aggiornamenti impliciti di `uv.lock` e segnala il disallineamento con `pyproject.toml`.
 
+Per verificare versione e cartella dell'interprete effettivamente usato:
+
+```sh
+uv run --locked python -c "import sys; print(sys.version); print(sys.base_prefix)"
+```
+
+Se l'interprete proviene dalla cartella di un altro progetto, si può rendere l'ambiente indipendente usando un Python gestito da `uv`. Da PowerShell:
+
+```powershell
+uv python install 3.13 --no-bin --no-registry
+if ($LASTEXITCODE -ne 0) { throw 'Installazione Python non riuscita' }
+$labPython = uv python find --managed-python 3.13
+if ($LASTEXITCODE -ne 0) { throw 'Interprete gestito non trovato' }
+uv sync --locked --python $labPython
+```
+
+L'installazione avviene nel profilo utente senza aggiungere comandi globali né registrazioni Windows. Il riallineamento può ricreare `.venv`; eseguirlo senza processi locali che la stiano usando, poi ripetere i [controlli locali](#controlli-locali). Il lockfile rimane invariato.
+
 Configurazioni e versioni delle dipendenze sono in [pyproject.toml](../pyproject.toml) e [uv.lock](../uv.lock). Le versioni degli ambienti già collaudati sono nel [registro](stato.md#registro-dei-collaudi-applicativi).
 
 ## Riprendere lo sviluppo
@@ -31,7 +49,7 @@ docker version
 docker compose version
 ```
 
-Preservare le modifiche e le configurazioni locali già presenti. Un remote non è necessario per lavorare in locale; pubblicazione del repository e CI restano fra le [decisioni aperte](stato.md#decisioni-da-prendere-quando-serviranno).
+Preservare le modifiche e le configurazioni locali già presenti. Un remote non è necessario per lavorare in locale; il repository remoto è su GitHub e la [CI di base](#ci-su-github) è definita nel progetto.
 
 Su un nuovo checkout o dopo un cambio di macchina, seguire questa sequenza prima di aggiungere un incremento:
 
@@ -100,6 +118,21 @@ uv build
 I test predefiniti non richiedono Docker; quelli marcati `integration` sono esclusi per default. Coprono pacchetto installato, contratti, pubblicazione e cause di fallimento, timeout, metadati, ordine handler → ack, reject, esiti incerti e shutdown.
 
 Il [test del pacchetto](../tests/test_package.py) verifica che `observability_lab` sia importabile e che siano presenti i metadati della distribuzione installata. La struttura `src/` e la modalità `importlib` di pytest richiedono l'installazione del pacchetto senza aggiungere `src/` a `PYTHONPATH`. La build produce wheel e archivio sorgente in `dist/`. Ambienti, cache e artefatti generati sono esclusi da Git tramite [.gitignore](../.gitignore); il lockfile va versionato.
+
+### CI su GitHub
+
+Il workflow [ci.yml](../.github/workflows/ci.yml) esegue due job indipendenti su runner GitHub Ubuntu 24.04, a ogni push su `main`, per le pull request e con avvio manuale dalla scheda Actions:
+
+| Job | Controlli |
+|---|---|
+| `Test unitari e qualità` | Ruff, formattazione, docstring, test predefiniti e build di wheel e archivio sorgente |
+| `Integrazione RabbitMQ` | Validazione Compose, avvio del solo broker con attesa del healthcheck e test `integration` |
+
+Entrambi installano `uv 0.13.7`, Python dalla `.python-version` e le dipendenze con `uv sync --locked`. La configurazione segue la [guida ufficiale uv per GitHub Actions](https://docs.astral.sh/uv/guides/integration/github/). Le action sono fissate a commit con la versione indicata nel commento; il token ha solo `contents: read`. La cache uv è separata per job e le esecuzioni superate da nuovi commit vengono annullate.
+
+Il broker riusa immagine, credenziali locali e healthcheck di [compose.yaml](../compose.yaml), senza secret aggiuntivi. In caso di errore vengono mostrati i suoi log; al termine il job rimuove container, rete e volume del runner temporaneo. Questa pulizia è specifica della CI: in locale conservare il volume come descritto nelle [procedure di arresto](#arresto-e-modifiche-al-codice).
+
+La build verifica il pacchetto Python. La build Docker e `scripts/verify_step1.py` restano nel [collaudo locale completo](#collaudo-dei-servizi-in-container). Dopo la pubblicazione del workflow, verificare entrambi i job nella scheda Actions; predisporre il file non attesta ancora un'esecuzione riuscita su GitHub.
 
 ### Integrazione con RabbitMQ
 
