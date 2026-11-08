@@ -1,0 +1,44 @@
+[project]
+name = "observability-lab"
+version = "0.1.0"
+description = "Laboratorio locale di osservabilità distribuita."
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "aio-pika==10.1.0",
+    "fastapi==0.142.2",
+    "pydantic==2.13.5",
+    "pydantic-settings==2.15.0",
+    "uvicorn==0.54.0",
+]
+
+[build-system]
+requires = ["uv_build==0.8.23"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "httpx==0.28.1",
+    "pydocstyle==6.3.0",
+    "pytest==9.1.1",
+    "pytest-asyncio==1.4.0",
+    "ruff==0.16.10",
+]
+
+[tool.uv]
+required-version = ">=0.8.23"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--import-mode=importlib", "--strict-config", "--strict-markers", "-m", "not integration"]
+markers = ["integration: richiede RabbitMQ avviato con Docker Compose"]
+asyncio_mode = "strict"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py313"
+line-length = 88
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

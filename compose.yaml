@@ -1,0 +1,49 @@
+name: observability-lab
+
+x-application: &application
+  image: observability-lab:step1
+  build: .
+  environment:
+    LAB_AMQP_URL: "amqp://${RABBITMQ_USER:-lab}:${RABBITMQ_PASSWORD:-lab}@rabbitmq:5672/"
+    LAB_CONNECT_TIMEOUT: ${LAB_CONNECT_TIMEOUT:-10}
+    LAB_OPERATION_TIMEOUT: ${LAB_OPERATION_TIMEOUT:-5}
+    LAB_RECONNECT_INTERVAL: ${LAB_RECONNECT_INTERVAL:-2}
+    LAB_SHUTDOWN_TIMEOUT: ${LAB_SHUTDOWN_TIMEOUT:-5}
+  depends_on:
+    rabbitmq:
+      condition: service_healthy
+  stop_grace_period: 15s
+  restart: "no"
+
+services:
+  rabbitmq:
+    image: rabbitmq:4.3.6-management@sha256:8dd6e3570ddaa2ef82a6c3a8950e79c1f73893adfbdddbc374fc1f1ac8a0f5dd
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-lab}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-lab}
+    ports:
+      - "127.0.0.1:${LAB_AMQP_PORT:-5672}:5672"
+      - "127.0.0.1:${LAB_MANAGEMENT_PORT:-15672}:15672"
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    stop_grace_period: 30s
+    restart: "no"
+
+  api:
+    <<: *application
+    ports:
+      - "127.0.0.1:${LAB_API_PORT:-8000}:8000"
+
+  worker:
+    <<: *application
+    command: ["python", "-m", "observability_lab.worker"]
+
+volumes:
+  rabbitmq-data:

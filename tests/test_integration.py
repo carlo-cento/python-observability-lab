@@ -1,0 +1,167 @@
+"""Confini reali HTTP/AMQP; ogni test usa nomi isolati sul broker locale."""
+
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import aio_pika
+import httpx
+import pytest
+import pytest_asyncio
+
+from observability_lab import api
+from observability_lab import worker as worker_module
+from observability_lab.contracts import CheckRequested
+from observability_lab.messaging import Broker, open_broker
+from observability_lab.settings import Settings
+from observability_lab.worker import Worker
+
+pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
+
+
+@pytest_asyncio.fixture
+async def real_broker():
+    """Crea exchange/coda unici e li elimina alla fine, senza toccare il laboratorio."""
+    suffix = uuid4().hex
+    settings = Settings(
+        exchange_name=f"lab.tests.{suffix}", queue_name=f"lab.tests.{suffix}.worker"
+    )
+    async with open_broker(settings, "integration-test") as broker:
+        try:
+            yield broker
+        finally:
+            async with asyncio.timeout(settings.operation_timeout):
+                await broker.queue.delete(timeout=settings.operation_timeout)
+                await broker.exchange.delete(timeout=settings.operation_timeout)
+
+
+@pytest_asyncio.fixture
+async def real_client(monkeypatch: pytest.MonkeyPatch, real_broker: Broker):
+    """Esegue il confine HTTP reale con le risorse AMQP isolate del test."""
+
+    @asynccontextmanager
+    async def shared_broker(settings, service):
+        """Lascia al fixture esterno la chiusura della connessione di test."""
+        yield real_broker
+
+    monkeypatch.setattr(api, "open_broker", shared_broker)
+    app = api.create_app(real_broker.settings)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            yield client
+
+
+async def test_http_to_broker_to_worker(
+    real_broker: Broker, real_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Il messaggio attraversa tutti i confini e il worker completa l'ack."""
+    acknowledged = asyncio.Event()
+    observed = {}
+
+    def record_event(logger, event, outcome, **fields) -> None:
+        """Registra l'esito del consumer dopo l'ack, separato dal publish HTTP."""
+        if event == "message_acked":
+            observed.update(fields)
+            acknowledged.set()
+
+    monkeypatch.setattr(worker_module, "log_event", record_event)
+    handler = AsyncMock()
+    worker = Worker(real_broker, handler)
+    await worker.start()
+    try:
+        response = await real_client.post("/checks", json={"code": "ABC123"})
+        assert response.status_code == 202
+        await asyncio.wait_for(acknowledged.wait(), timeout=5)
+        assert observed["message_id"] == response.json()["message_id"]
+        assert observed["request_id"] == response.json()["request_id"]
+        handler.assert_awaited_once_with(CheckRequested(code="ABC123"))
+    finally:
+        await worker.stop()
+    assert await real_broker.queue.get(fail=False, timeout=5) is None
+
+
+async def test_publication_with_worker_stopped(
+    real_broker: Broker, real_client
+) -> None:
+    """Un 202 può precedere il consumo; il messaggio resta in coda e persistente."""
+    response = await real_client.post("/checks", json={"code": "ABC123"})
+    assert response.status_code == 202
+    message = await real_broker.queue.get(timeout=5)
+    assert message.message_id == response.json()["message_id"]
+    assert message.correlation_id == response.json()["request_id"]
+    assert message.delivery_mode == aio_pika.DeliveryMode.PERSISTENT
+    assert json.loads(message.body) == {"code": "ABC123"}
+    assert "sent_at" in message.headers
+    await message.ack()
+
+
+async def test_unroutable_publish_is_503(real_broker: Broker, real_client) -> None:
+    """Senza binding mandatory impedisce il 202 anche se arriva una conferma."""
+    await real_broker.queue.unbind(
+        real_broker.exchange, routing_key=real_broker.settings.routing_key, timeout=5
+    )
+    response = await real_client.post("/checks", json={"code": "ABC123"})
+    assert response.status_code == 503
+    assert response.json()["reason"] == "unroutable"
+    assert await real_broker.queue.get(fail=False, timeout=5) is None
+
+
+async def test_invalid_message_is_discarded(
+    real_broker: Broker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Il JSON invalido viene scartato e la coda resta vuota."""
+    rejected = asyncio.Event()
+
+    def record_event(logger, event, outcome, **fields) -> None:
+        """Segnala al test il completamento del reject manuale."""
+        if event == "message_rejected":
+            rejected.set()
+
+    monkeypatch.setattr(worker_module, "log_event", record_event)
+    handler = AsyncMock()
+    worker = Worker(real_broker, handler)
+    await worker.start()
+    try:
+        await real_broker.exchange.publish(
+            aio_pika.Message(
+                body=b"invalid-json", delivery_mode=aio_pika.DeliveryMode.PERSISTENT
+            ),
+            routing_key=real_broker.settings.routing_key,
+            mandatory=True,
+            timeout=5,
+        )
+        await asyncio.wait_for(rejected.wait(), timeout=5)
+    finally:
+        await worker.stop()
+    handler.assert_not_awaited()
+    assert await real_broker.queue.get(fail=False, timeout=5) is None
+
+
+async def test_unacked_delivery_returns_after_connection_loss(
+    real_broker: Broker,
+) -> None:
+    """La chiusura prima dell'ack riconsegna il messaggio con lo stesso ID."""
+    message_id = str(uuid4())
+    await real_broker.publish(CheckRequested(code="ABC123"), str(uuid4()), message_id)
+    connection = await aio_pika.connect(
+        real_broker.settings.amqp_url.get_secret_value(), timeout=5
+    )
+    try:
+        channel = await connection.channel()
+        queue = await channel.declare_queue(
+            real_broker.settings.queue_name, passive=True, timeout=5
+        )
+        first_delivery = await queue.get(timeout=5)
+        assert first_delivery.message_id == message_id
+        assert not first_delivery.redelivered
+        # La chiusura riaccoda la consegna non confermata; non è un retry applicativo.
+    finally:
+        await connection.close()
+    message = await real_broker.queue.get(timeout=5)
+    assert message.message_id == message_id
+    assert message.redelivered
+    await message.ack()

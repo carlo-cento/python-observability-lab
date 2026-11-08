@@ -1,0 +1,88 @@
+# Dalla richiesta al consumo
+
+[Indice della guida](README.md) · [Architettura](architettura.md) · [Esperimenti](esperimenti.md) · [Glossario](glossario.md)
+
+## Contratto HTTP
+
+L'endpoint applicativo è `POST /checks`, con un body come questo:
+
+```json
+{"code":"ABC123"}
+```
+
+`CheckRequested` richiede una stringa non vuota dopo la rimozione degli spazi esterni. Non impone un formato di dominio e non converte il codice in maiuscolo. Codice mancante, vuoto, di tipo diverso, array e campi aggiuntivi producono `422`, prima di qualsiasi pubblicazione.
+
+Una richiesta valida genera due UUID: `request_id` identifica la richiesta HTTP; `message_id` identifica il singolo messaggio. La risposta `202` li restituisce entrambi. Questa distinzione prepara il passo futuro in cui una richiesta potrà generare più messaggi.
+
+## Topologia e contenuto AMQP
+
+Con i valori predefiniti:
+
+```mermaid
+flowchart TB
+    exchange["Exchange topic durable<br/>lab.checks"]
+    queue["Coda classic durable<br/>lab.checks.worker"]
+    exchange -->|"Binding esplicito<br/>routing key: check.requested"| queue
+```
+
+Si pubblica sull'exchange; il binding determina l'instradamento alla coda; il worker consuma dalla coda. API e worker dichiarano la stessa topologia. La dichiara anche l'API per poter pubblicare con il worker fermo.
+
+| Parte del messaggio | Contenuto |
+|---|---|
+| Body JSON UTF-8 | Solo il codice validato, per esempio `{"code":"ABC123"}` |
+| `message_id` | Identificativo della pubblicazione |
+| `correlation_id` | Il `request_id` HTTP |
+| Header `sent_at` | Istante UTC registrato alla costruzione del messaggio, prima del publish |
+| `delivery_mode` | Persistente |
+| `type` | `check.requested` |
+
+Il contratto applicativo e i metadati di trasporto rimangono separati. Al momento non viene trasportato `traceparent`.
+
+## Che cosa garantisce il 202
+
+Il publisher usa `publisher_confirms=True`, `mandatory=True` e `on_return_raises=True`. L'API risponde `202` dopo un confirm positivo e in assenza di ritorno del messaggio per mancato instradamento.
+
+Il **publisher confirm** è il riscontro del broker alla pubblicazione. Il **consumer ack** è il riscontro inviato dal worker dopo l'elaborazione. Sono momenti distinti: un `202` permette di considerare accettata e instradata la pubblicazione, mentre l'elaborazione può essere ancora in attesa.
+
+`durable` riguarda la topologia, cioè exchange e coda; la persistenza del messaggio riguarda invece il contenuto pubblicato. La persistenza delle prove del laboratorio richiede entrambi, conferma di pubblicazione e conservazione dei dati del broker. Il volume nominato mantiene i dati quando il container viene ricreato; `hostname: rabbitmq` in Compose conserva l'identità del nodo RabbitMQ. Riavvio del broker e ricreazione del container sono due prove separate.
+
+## Pubblicazione fallita o incerta
+
+Se non può accertare il successo, l'API risponde `503` con `detail`, `reason`, `request_id` e `message_id`.
+
+| `reason` | Significato |
+|---|---|
+| `unroutable` | Messaggio restituito per mancato instradamento |
+| `negative_confirmation` | Conferma negativa del broker |
+| `confirmation_timeout` | Esito non ottenuto entro il limite, anche durante l'attesa del recupero del canale |
+| `connection_lost` | Errore di trasporto o connessione |
+| `missing_confirmation` | Risultato diverso dal confirm positivo atteso |
+
+Dopo un timeout il broker potrebbe aver già ricevuto il messaggio. Il publisher non ripubblica automaticamente; ripetere la richiesta HTTP genera nuovi identificativi e può duplicare il lavoro. Cercare gli ID nei log aiuta a ricostruire l'esito osservato.
+
+## Elaborazione e ack manuale
+
+Il worker usa `prefetch_count=1` e `no_ack=False`: per questo consumer c'è al massimo una consegna non confermata alla volta. Il prefetch limita le consegne in volo; nei passi futuri andrà distinto dal limite delle elaborazioni concorrenti.
+
+Il callback segue questa sequenza:
+
+1. Registra `message_received`, con identificativi e flag `redelivered`.
+2. Valida il body con `CheckRequested` e chiama `process_check`.
+3. In caso di successo registra `message_processed`, invia l'ack e registra `message_acked`.
+4. In caso di input invalido o errore dell'handler registra `processing_failed`, invia `reject(requeue=False)` e registra `message_rejected`.
+
+L'handler minimo registra il codice a livello debug, normalmente non visibile con il livello INFO. Gli eventi del callback consentono comunque di osservare il consumo. `message_acked` indica che l'invio dell'ack è riuscito; se ack o reject falliscono durante il trasporto, il worker registra `settlement_uncertain` e non riusa il delivery tag su un nuovo canale.
+
+## Riconsegna ed errori
+
+Se il processo o la connessione si interrompono prima dell'ack, RabbitMQ può riconsegnare il messaggio. Il flag `redelivered` aiuta a riconoscere questa situazione. Il lavoro può quindi essere eseguito più di una volta.
+
+Un errore dell'handler segue invece la politica esplicita `requeue=False`: oggi manca una DLQ e il messaggio rifiutato viene scartato. Questa politica resta prevista fino al passo 6, quando arriveranno retry limitati e dead letter queue.
+
+La riconsegna del broker e il retry applicativo hanno cause diverse: il primo può seguire una consegna senza ack; il secondo richiede una politica di nuovi tentativi, oggi assente. La futura idempotenza su `message_id` e la cache per codice avranno inoltre scopi distinti: riconoscere un lavoro ripetuto e riusare un risultato.
+
+## Leggere i log
+
+Gli eventi applicativi sono JSON su stdout, con timestamp UTC, servizio, livello, evento ed esito. Richiesta, messaggio, codice e `redelivered` sono inclusi quando disponibili. `request_id` e `message_id` permettono di collegare manualmente pubblicazione e consumo; `trace_id` e `span_id` arriveranno con il tracing.
+
+I log dei processi possono essere intercalati: il consumo può essere già iniziato quando l'API registra `message_published`. Per una prova guidata, seguire il [primo esperimento](esperimenti.md#seguire-una-richiesta).

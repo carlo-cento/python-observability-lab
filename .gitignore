@@ -1,0 +1,19 @@
+# Ambiente locale e cache degli strumenti
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Artefatti di packaging
+dist/
+build/
+*.egg-info/
+
+# Configurazione locale
+.env
+.env.*
+!.env.example
+.DS_Store
