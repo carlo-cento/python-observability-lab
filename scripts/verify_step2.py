@@ -1,0 +1,222 @@
+"""Collauda trace, backlog e guasto del Collector conservando il volume AMQP.
+
+Interrompe temporaneamente worker, Collector e API. Richiede coda vuota,
+topologia e timeout predefiniti, senza altre richieste durante le prove.
+"""
+
+import argparse
+import json
+import os
+import time
+from datetime import datetime
+
+from opentelemetry.proto.trace.v1.trace_pb2 import Span
+from verify_step1 import (
+    API,
+    compose,
+    container_state,
+    publish,
+    queue_state,
+    request_json,
+    wait_consumed,
+    wait_until,
+    wait_worker,
+)
+
+JAEGER = f"http://127.0.0.1:{os.getenv('LAB_JAEGER_PORT', '16686')}"
+SERVER = "POST /checks"
+PRODUCER = "publish lab.checks"
+CONSUMER = "consume lab.checks.worker"
+PROCESSING = "process_check"
+
+
+def attributes(span: dict) -> dict:
+    """Legge gli attributi OTLP JSON, preservandone i valori scalari."""
+    return {
+        attribute["key"]: next(iter(attribute["value"].values()))
+        for attribute in span.get("attributes", [])
+    }
+
+
+def log_context(message_id: str, service: str) -> dict:
+    """Trova il contesto nei log dello specifico messaggio, senza cercare in Jaeger."""
+    for line in compose("logs", "--no-color", "--no-log-prefix", service).splitlines():
+        if line.startswith("{"):
+            event = json.loads(line)
+            if event.get("message_id") == message_id and "trace_id" in event:
+                return event
+    return {}
+
+
+def find_trace(message_id: str, service: str, operations: set[str]) -> dict:
+    """Attende gli span richiesti nella trace del messaggio specifico.
+
+    L'API v3 restituisce OTLP JSON. Il trace ID viene dai log correlati;
+    il polling tollera l'esportazione a batch senza usare attese fisse.
+
+    Args:
+        message_id: ID applicativo da cercare nei log correlati.
+        service: Servizio da cui leggere il contesto nei log, ``api`` o ``worker``.
+        operations: Nomi degli span che devono essere già disponibili.
+
+    Returns:
+        Trace con span e identità dei servizi ricavati dall'OTLP JSON di Jaeger.
+    """
+    context = log_context(message_id, service)
+    assert context, (message_id, service)
+    trace_id = context["trace_id"]
+    found = {}
+
+    def available() -> bool:
+        """Accetta solo una trace che contiene tutti gli span attesi."""
+        status, body = request_json(f"{JAEGER}/api/v3/traces/{trace_id}")
+        if status == 200:
+            spans = [
+                {**span, "service": attributes(resource["resource"])["service.name"]}
+                for resource in body.get("result", {}).get("resourceSpans", [])
+                for scope in resource.get("scopeSpans", [])
+                for span in scope.get("spans", [])
+            ]
+            if operations <= {span["name"] for span in spans}:
+                found.update(traceId=trace_id, spans=spans)
+                return True
+        return False
+
+    wait_until(available, f"span {sorted(operations)} per {message_id}")
+    return found
+
+
+def span_named(trace: dict, name: str) -> dict:
+    """Richiede uno span unico con il nome atteso, rilevando anche duplicazioni."""
+    matches = [span for span in trace["spans"] if span["name"] == name]
+    assert len(matches) == 1, (name, len(matches))
+    return matches[0]
+
+
+def assert_parent(child: dict, parent: dict) -> None:
+    """Verifica la relazione causale, non soltanto la presenza nella stessa trace."""
+    assert child.get("parentSpanId") == parent["spanId"], child
+    assert child["traceId"] == parent["traceId"]
+
+
+def assert_log_context(message_id: str, trace: dict, consumer: dict) -> None:
+    """Collega l'ack dello stesso messaggio alla trace e allo span di consumo."""
+    for line in compose("logs", "--no-color", "--no-log-prefix", "worker").splitlines():
+        if not line.startswith("{"):
+            continue
+        event = json.loads(line)
+        if (
+            event.get("event") == "message_acked"
+            and event.get("message_id") == message_id
+        ):
+            assert event["trace_id"] == trace["traceId"].zfill(32)
+            assert event["span_id"] == consumer["spanId"].zfill(16)
+            return
+    raise AssertionError(f"Ack correlato non trovato: {message_id}")
+
+
+def connected_trace(message_id: str, *, minimum_delay_ms: float = 0) -> dict:
+    """Verifica l'intera catena HTTP/AMQP e la stima del tempo di consegna.
+
+    Args:
+        message_id: Pubblicazione già confermata dall'API.
+        minimum_delay_ms: Attesa minima accumulata con il worker fermo.
+
+    Returns:
+        Trace verificata, utile per aprirla nella UI.
+    """
+    wait_consumed(message_id)
+    trace = find_trace(message_id, "api", {SERVER, PRODUCER, CONSUMER, PROCESSING})
+    server, producer, consumer, processing = (
+        span_named(trace, name) for name in (SERVER, PRODUCER, CONSUMER, PROCESSING)
+    )
+    assert len(trace["spans"]) == 4, trace["spans"]
+    assert_parent(producer, server)
+    assert_parent(consumer, producer)
+    assert_parent(processing, consumer)
+    for span, service, kind in (
+        (server, "api", Span.SPAN_KIND_SERVER),
+        (producer, "api", Span.SPAN_KIND_PRODUCER),
+        (consumer, "worker", Span.SPAN_KIND_CONSUMER),
+    ):
+        assert span["service"] == service
+        assert span["kind"] == kind
+    assert processing["service"] == "worker"
+    metadata = attributes(consumer)
+    assert metadata["messaging.message.id"] == message_id
+    assert metadata["lab.delivery_latency_ms"] >= minimum_delay_ms
+    sent = datetime.fromisoformat(metadata["lab.sent_at"])
+    received = datetime.fromisoformat(metadata["lab.received_at"])
+    calculated_ms = (received - sent).total_seconds() * 1000
+    assert abs(calculated_ms - metadata["lab.delivery_latency_ms"]) < 1
+    assert_log_context(message_id, trace, consumer)
+    print(f"OK trace unica: {JAEGER}/trace/{trace['traceId']}")
+    return trace
+
+
+def disconnected_trace() -> None:
+    """Verifica il controllo negativo dopo la rimozione temporanea dell'inject."""
+    message_id = publish("STEP2-NO-CONTEXT")
+    wait_consumed(message_id)
+    api_trace = find_trace(message_id, "api", {SERVER, PRODUCER})
+    worker_trace = find_trace(message_id, "worker", {CONSUMER, PROCESSING})
+    assert api_trace["traceId"] != worker_trace["traceId"]
+    assert len(api_trace["spans"]) == len(worker_trace["spans"]) == 2
+    assert_parent(span_named(api_trace, PRODUCER), span_named(api_trace, SERVER))
+    consumer = span_named(worker_trace, CONSUMER)
+    assert not consumer.get("parentSpanId"), consumer
+    assert_parent(span_named(worker_trace, PROCESSING), consumer)
+    assert_log_context(message_id, worker_trace, consumer)
+    print(f"OK trace API separata: {JAEGER}/trace/{api_trace['traceId']}")
+    print(f"OK nuova trace worker: {JAEGER}/trace/{worker_trace['traceId']}")
+
+
+def collector_outage() -> None:
+    """Verifica flusso e arresto regolare anche con il Collector spento."""
+    compose("stop", "otel-collector")
+    try:
+        wait_consumed(publish("STEP2-COLLECTOR-DOWN"))
+        compose("stop", "api", "worker")
+        for service in ("api", "worker"):
+            state = container_state(service)
+            assert state["ExitCode"] == 0, (service, state)
+        print("OK Collector spento: pubblicazione, ack e arresto con codice 0")
+    finally:
+        compose("start", "otel-collector", "api", "worker")
+        wait_until(lambda: request_json(API + "/openapi.json")[0] == 200, "API pronta")
+        wait_worker()
+
+
+def main() -> None:
+    """Esegue il collaudo completo oppure il solo controllo negativo guidato."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--expect-disconnected",
+        action="store_true",
+        help="attende due trace, dopo aver disabilitato temporaneamente l'inject",
+    )
+    arguments = parser.parse_args()
+    wait_until(lambda: request_json(API + "/openapi.json")[0] == 200, "API pronta")
+    state = queue_state()
+    assert state.get("messages") == 0 and state.get("consumers") == 1, state
+    if arguments.expect_disconnected:
+        disconnected_trace()
+        return
+    try:
+        connected_trace(publish("STEP2-TRACE"))
+        compose("stop", "worker")
+        message_id = publish("STEP2-BACKLOG")
+        time.sleep(5)
+        compose("start", "worker")
+        wait_worker()
+        trace = connected_trace(message_id, minimum_delay_ms=5000)
+        delay = attributes(span_named(trace, CONSUMER))["lab.delivery_latency_ms"]
+        print(f"OK backlog: {delay:.0f} ms da invio a ricezione; prefetch=1")
+        collector_outage()
+        connected_trace(publish("STEP2-RESTORED"))
+    finally:
+        compose("start", "otel-collector", "api", "worker")
+
+
+if __name__ == "__main__":
+    main()

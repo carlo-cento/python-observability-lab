@@ -14,17 +14,17 @@ from observability_lab.messaging import Broker, PublicationFailed
 
 
 @pytest.fixture
-def application(monkeypatch: pytest.MonkeyPatch, broker: Broker):
+def application(monkeypatch: pytest.MonkeyPatch, broker: Broker, tracing):
     """Crea l'API con ciclo di vita reale e un publisher senza rete."""
     broker.publish = AsyncMock()
 
     @asynccontextmanager
-    async def fake_broker(settings, service):
+    async def fake_broker(settings, service, *, tracer):
         """Condivide il publisher simulato per tutta la durata dell'API."""
         yield broker
 
     monkeypatch.setattr(api, "open_broker", fake_broker)
-    return api.create_app(broker.settings)
+    return api.create_app(broker.settings, tracer_provider=tracing[0]["api"])
 
 
 @pytest_asyncio.fixture

@@ -10,6 +10,8 @@ import aio_pika
 import httpx
 import pytest
 import pytest_asyncio
+from opentelemetry.trace import SpanKind
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from observability_lab import api
 from observability_lab import worker as worker_module
@@ -22,13 +24,15 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 
 @pytest_asyncio.fixture
-async def real_broker():
+async def real_broker(tracing):
     """Crea exchange/coda unici e li elimina alla fine, senza toccare il laboratorio."""
     suffix = uuid4().hex
     settings = Settings(
         exchange_name=f"lab.tests.{suffix}", queue_name=f"lab.tests.{suffix}.worker"
     )
-    async with open_broker(settings, "integration-test") as broker:
+    async with open_broker(
+        settings, "integration-test", tracer=tracing[0]["api"].get_tracer("test")
+    ) as broker:
         try:
             yield broker
         finally:
@@ -38,16 +42,16 @@ async def real_broker():
 
 
 @pytest_asyncio.fixture
-async def real_client(monkeypatch: pytest.MonkeyPatch, real_broker: Broker):
+async def real_client(monkeypatch: pytest.MonkeyPatch, real_broker: Broker, tracing):
     """Esegue il confine HTTP reale con le risorse AMQP isolate del test."""
 
     @asynccontextmanager
-    async def shared_broker(settings, service):
+    async def shared_broker(settings, service, *, tracer):
         """Lascia al fixture esterno la chiusura della connessione di test."""
         yield real_broker
 
     monkeypatch.setattr(api, "open_broker", shared_broker)
-    app = api.create_app(real_broker.settings)
+    app = api.create_app(real_broker.settings, tracer_provider=tracing[0]["api"])
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -165,3 +169,54 @@ async def test_unacked_delivery_returns_after_connection_loss(
     assert message.message_id == message_id
     assert message.redelivered
     await message.ack()
+
+
+@pytest.mark.parametrize("propagate", [True, False])
+async def test_trace_context_crosses_real_broker(
+    real_broker, real_client, tracing, monkeypatch, propagate
+) -> None:
+    """Due provider e connessioni distinti verificano gli header dopo RabbitMQ."""
+    acknowledged = asyncio.Event()
+
+    def record_event(logger, event, outcome, **fields):
+        """Segnala il completamento effettivo dell'ack del worker."""
+        if event == "message_acked":
+            acknowledged.set()
+
+    monkeypatch.setattr(worker_module, "log_event", record_event)
+    if not propagate:
+        monkeypatch.setattr(
+            TraceContextTextMapPropagator, "inject", lambda *args, **kwargs: None
+        )
+    async with open_broker(
+        real_broker.settings,
+        "integration-worker",
+        tracer=tracing[0]["worker"].get_tracer("test"),
+    ) as worker_broker:
+        worker = Worker(worker_broker, AsyncMock())
+        await worker.start()
+        try:
+            response = await real_client.post("/checks", json={"code": "ABC123"})
+            assert response.status_code == 202
+            await asyncio.wait_for(acknowledged.wait(), timeout=5)
+        finally:
+            await worker.stop()
+
+    spans = tracing[1].get_finished_spans()
+    assert len(spans) == 4
+    server = next(span for span in spans if span.kind == SpanKind.SERVER)
+    producer = next(span for span in spans if span.kind == SpanKind.PRODUCER)
+    consumer = next(span for span in spans if span.kind == SpanKind.CONSUMER)
+    processing = next(span for span in spans if span.name == "process_check")
+    assert producer.parent.span_id == server.context.span_id
+    assert processing.parent.span_id == consumer.context.span_id
+    assert producer.resource.attributes["service.name"] == "api"
+    assert consumer.resource.attributes["service.name"] == "worker"
+    if propagate:
+        assert consumer.parent.span_id == producer.context.span_id
+        assert consumer.parent.is_remote
+        assert consumer.context.trace_id == producer.context.trace_id
+    else:
+        assert consumer.parent is None
+        assert consumer.context.trace_id != producer.context.trace_id
+    assert await real_broker.queue.get(fail=False, timeout=5) is None

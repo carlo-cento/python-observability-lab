@@ -69,11 +69,11 @@ Ogni passo aggiunge un pezzo al sistema funzionante e si chiude con una prova co
 | **5 — Cache** | Lettura Redis prima di `upstream`, scrittura delle sole risposte riuscite con TTL e indicazione di hit/miss nella trace. | Ripetere un codice evita la chiamata HTTP; dopo la scadenza del TTL, la chiamata ricompare. |
 | **6 — Guasti e riconsegna** | Retry con limite e attesa, dead letter queue e osservazione dei messaggi riconsegnati. | Un errore transitorio viene riprovato; uno persistente termina nella DLQ senza creare un ciclo infinito. |
 | **7 — Log correlati** | Log strutturati inviati al Collector, Elasticsearch per log e storage delle trace, Grafana con il collegamento `trace_id` → Jaeger. | Si trova un log di errore in Grafana e da lì si apre la trace della stessa richiesta. |
-| **8 — Riproducibilità** | Consolidamento della CI già predisposta e delle istruzioni per gli esperimenti e l'avvio con Compose. | Un checkout pulito avvia il laboratorio e riproduce i casi documentati senza passaggi impliciti. |
+| **8 — Riproducibilità** | Consolidamento della CI già attiva e delle istruzioni per gli esperimenti e l'avvio con Compose. | Un checkout pulito avvia il laboratorio e riproduce i casi documentati senza passaggi impliciti. |
 
-I primi traguardi sono il messaggio che attraversa il sistema (passo 1) e la trace unica tra API e worker (passo 2). Redis, Elasticsearch e Grafana arrivano quando esiste già qualcosa di preciso da osservare.
+I primi traguardi sono raggiunti: il messaggio attraversa il sistema (passo 1) e una trace unisce API e worker (passo 2). Il prossimo incremento è la dipendenza HTTP del passo 3; Redis, Elasticsearch e Grafana arrivano nei rispettivi passi successivi.
 
-La [CI essenziale su GitHub](sviluppo.md#ci-su-github), prevista nel passo 8, viene anticipata prima del passo 2 per verificare automaticamente i test e i controlli già disponibili. Il prossimo incremento applicativo resta il tracing; gli altri obiettivi di riproducibilità restano nel passo 8.
+La [CI essenziale su GitHub](sviluppo.md#ci-su-github), prevista nel passo 8, è stata anticipata prima del passo 2 per verificare automaticamente i test e i controlli già disponibili. Gli altri obiettivi di riproducibilità restano nel passo 8.
 
 La persistenza del passo 1 richiede messaggi persistenti, coda ed exchange durable e conferme di pubblicazione. Il volume conserva i dati quando si ricrea il container; il riavvio del broker e la ricreazione del container sono due prove distinte, eseguite con il worker fermo e un messaggio confermato in attesa. Eliminare il volume azzera intenzionalmente lo stato del laboratorio.
 
@@ -89,7 +89,7 @@ L'idempotenza basata su `message_id` è un esercizio facoltativo del passo 6. Il
 
 Le prove sul sistema attuale sono nella [guida agli esperimenti](../docs/esperimenti.md). Aggiungere istruzioni eseguibili alla guida quando il relativo comportamento viene implementato:
 
-- **Passo 2:** rimuovere e ripristinare `traceparent`; fermare il worker, accumulare attesa e confrontarla con i tempi della trace.
+- **Passo 2, disponibile nella guida:** rimuovere e ripristinare la propagazione di `traceparent`; fermare il worker, accumulare attesa e confrontarla con i tempi della trace; osservare il flusso con Collector spento.
 - **Passi 3 e 4:** con latenza HTTP fissata e backlog, variare prefetch e concorrenza; distinguere attesa prima della ricezione e prima dell'elaborazione e confrontare la sovrapposizione degli span. Introdurre temporaneamente una chiamata bloccante per osservarne l'effetto sull'event loop.
 - **Passo 5:** ripetere un codice prima e dopo la scadenza del TTL, osservando cache hit, miss e chiamate a upstream.
 - **Passo 6:** forzare timeout, retry e riconsegna, seguendo il messaggio fino alla DLQ.

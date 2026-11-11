@@ -4,7 +4,7 @@
 
 Definizioni dei termini introdotti nella guida e nei documenti di sviluppo, raccolte per argomento. I nomi inglesi e gli identificativi del codice permettono di ritrovare una voce anche con la ricerca nella pagina.
 
-Il sistema attuale comprende i **passi 0 e 1**. Le voci indicate come **previste** spiegano concetti già citati nel [piano](../dev/progetto.md), ancora da implementare. Lo [stato dello sviluppo](../dev/stato.md) resta il riferimento per l'avanzamento.
+Il sistema attuale comprende i **passi 0, 1 e 2**. Le voci indicate come **previste** spiegano concetti già citati nel [piano](../dev/progetto.md), ancora da implementare. Lo [stato dello sviluppo](../dev/stato.md) resta il riferimento per l'avanzamento.
 
 ## Indice per argomento
 
@@ -13,7 +13,7 @@ Il sistema attuale comprende i **passi 0 e 1**. Le voci indicate come **previste
 - [Conferme, errori e affidabilità](#conferme-errori-e-affidabilità)
 - [Asincronia e ciclo di vita](#asincronia-e-ciclo-di-vita)
 - [Log, identificativi e tempi](#log-identificativi-e-tempi)
-- [Tracing e osservabilità previsti](#tracing-e-osservabilità-previsti)
+- [Tracing e osservabilità](#tracing-e-osservabilità)
 - [Cache prevista](#cache-prevista)
 - [Ambiente, container e verifiche](#ambiente-container-e-verifiche)
 - [Distinzioni da ricordare](#distinzioni-da-ricordare)
@@ -276,15 +276,15 @@ Un timestamp indica un istante. UTC è il riferimento temporale comune usato nei
 
 ### Latenza di consegna, attesa ed elaborazione
 
-L'intervallo invio → ricezione comprende trasporto e attesa nel broker. Ricezione → inizio elaborazione misura l'attesa nel worker; inizio → fine comprende lavoro e attese delle dipendenze. Le misure previste per il tracing non isolano automaticamente il solo tempo in coda: vedere il [piano](../dev/progetto.md#piano-di-realizzazione).
+L'intervallo invio → ricezione comprende trasporto e attesa nel broker. Ricezione → inizio elaborazione misura il tempo prima dell'handler, inclusa la validazione; inizio → fine comprende lavoro e attese delle dipendenze. Le misure del tracing non isolano automaticamente il solo tempo in coda: vedere la [lettura dei tempi](messaggistica.md#leggere-i-tempi).
 
 ### Collo di bottiglia
 
 Risorsa o fase che limita la velocità con cui il sistema smaltisce lavoro. Può essere una dipendenza lenta o una concorrenza troppo bassa; i tempi delle singole fasi aiutano a capire dove intervenire.
 
-## Tracing e osservabilità previsti
+## Tracing e osservabilità
 
-Questi concetti sono già nel [piano](../dev/progetto.md), ma il tracing **non è ancora configurato**. Il passo 2 introdurrà trace, SDK, Collector e Jaeger; raccolta centralizzata dei log e altri strumenti entreranno in seguito.
+Il passo 2 configura trace, SDK, Collector e Jaeger. La raccolta centralizzata dei log e gli altri strumenti indicati come previsti entreranno nei rispettivi passi del [piano](../dev/progetto.md).
 
 ### Osservabilità e telemetria
 
@@ -292,7 +292,7 @@ L'osservabilità è la capacità di comprendere il comportamento interno di un s
 
 ### Tracing distribuito e trace
 
-Il tracing distribuito collega le operazioni di una richiesta attraverso processi e servizi diversi. Una trace rappresenta il percorso complessivo tramite span collegati: qui dovrà unire richiesta HTTP, pubblicazione e consumo AMQP.
+Il tracing distribuito collega le operazioni di una richiesta attraverso processi e servizi diversi. Una trace rappresenta il percorso complessivo tramite span collegati: qui unisce richiesta HTTP, pubblicazione, consumo AMQP e handler.
 
 ### Span, parent e attributi
 
@@ -300,7 +300,7 @@ Uno span rappresenta un'operazione con inizio, fine e contesto. La relazione con
 
 ### trace_id e span_id
 
-`trace_id` identifica l'intera trace; `span_id` identifica una singola operazione al suo interno. Serviranno anche nei log per passare da un evento al percorso distribuito. Hanno ruoli diversi dagli ID applicativi di richiesta e messaggio.
+`trace_id` identifica l'intera trace; `span_id` identifica una singola operazione al suo interno. Sono presenti nei log quando uno span valido è corrente e permettono di passare dall'evento al percorso distribuito. Hanno ruoli diversi dagli ID applicativi di richiesta e messaggio.
 
 ### Contesto e context propagation
 
@@ -308,15 +308,15 @@ Il contesto trasporta le informazioni necessarie a collegare l'operazione corren
 
 ### Propagatore, inject ed extract
 
-Il propagatore codifica e decodifica il contesto nei metadati di trasporto. `inject` lo scrive negli header; `extract` lo ricostruisce in ricezione. Il worker dovrà applicarlo soltanto alla consegna corretta, evitando che un messaggio erediti il contesto di un altro.
+Il propagatore codifica e decodifica il contesto nei metadati di trasporto. `inject` lo scrive negli header; `extract` lo ricostruisce in ricezione. Il worker parte da un contesto vuoto e lo applica soltanto alla consegna corretta, evitando che un messaggio erediti il contesto di un altro.
 
 ### traceparent
 
-Header standard del W3C Trace Context che trasporta informazioni come `trace_id`, ID dello span propagato e flag di tracing. È previsto negli header AMQP dal passo 2; oggi il messaggio non lo contiene.
+Header standard del W3C Trace Context che trasporta informazioni come `trace_id`, ID dello span propagato e flag di tracing. Negli header AMQP contiene il contesto del producer. Se manca o è invalido il worker inizia una nuova trace. L'eventuale `tracestate` accompagna il contesto con informazioni aggiuntive del sistema di tracing.
 
 ### Instrumentazione manuale e automatica
 
-L'instrumentazione aggiunge la produzione di telemetria al codice. Quella manuale crea esplicitamente span e propagazione; quella automatica li aggiunge tramite integrazioni delle librerie. Il piano mantiene AMQP manuale fino alle verifiche del passo 4, poi prevede la sostituzione evitando span duplicati.
+L'instrumentazione aggiunge la produzione di telemetria al codice. Quella manuale crea esplicitamente span e propagazione; quella automatica li aggiunge tramite integrazioni delle librerie. HTTP usa l'integrazione ufficiale FastAPI; AMQP resta manuale fino alle verifiche del passo 4, poi il piano prevede la sostituzione evitando span duplicati.
 
 ### OpenTelemetry API e SDK
 
@@ -324,15 +324,19 @@ OpenTelemetry fornisce API e componenti per produrre e trasportare telemetria. L
 
 ### Exporter e OTLP
 
-L'exporter invia la telemetria a una destinazione. OTLP, OpenTelemetry Protocol, è il protocollo previsto per trasportarla dai servizi al Collector. Versioni e configurazione saranno definite nel passo 2.
+L'exporter invia la telemetria a una destinazione. OTLP, OpenTelemetry Protocol, trasporta le trace dai servizi al Collector e da questo a Jaeger. Il laboratorio usa protobuf su HTTP, con l'endpoint completo `/v1/traces` per l'exporter Python.
+
+### BatchSpanProcessor e campionamento
+
+Il batch processor raccoglie span terminati in una coda limitata e li esporta da un thread in background. Il campionamento decide quali trace registrare: il laboratorio registra tutte le trace per rendere ripetibili gli esercizi. Un buffer in memoria non garantisce la conservazione durante un guasto del Collector.
 
 ### OpenTelemetry Collector
 
-Processo che riceve, elabora e inoltra telemetria. Nel piano raccoglierà i dati dei servizi e li invierà ai sistemi di consultazione e storage.
+Processo che riceve, elabora e inoltra telemetria. Oggi riceve le trace OTLP HTTP di API e worker, le raggruppa in batch e le invia a Jaeger. Il trasporto centralizzato dei log arriverà al passo 7.
 
 ### Jaeger e storage in memoria
 
-Jaeger permette di raccogliere e consultare trace. Nel passo 2 userà storage in memoria: le trace non saranno conservate dopo il riavvio. Uno storage persistente è previsto più avanti.
+Jaeger permette di raccogliere e consultare trace. Il laboratorio usa storage in memoria: le trace non sono conservate dopo il riavvio. Uno storage persistente è previsto più avanti.
 
 ### Elasticsearch, Grafana e dashboard — previsti, passo 7
 
@@ -452,7 +456,7 @@ Una docstring documenta un modulo, una classe o una funzione nel codice Python. 
 
 ### CI (Continuous Integration)
 
-Esecuzione automatica di controlli quando si integrano modifiche al repository. Il progetto ha predisposto una [CI GitHub Actions](../dev/sviluppo.md#ci-su-github) per test unitari, controlli di qualità, build del pacchetto e test di integrazione con RabbitMQ reale. È stata anticipata rispetto al passo 8; lo [stato dello sviluppo](../dev/stato.md#ci-di-base-prima-del-passo-2) distingue le verifiche locali già superate dalla prima esecuzione su GitHub ancora da verificare.
+Esecuzione automatica di controlli quando si integrano modifiche al repository. Il progetto ha attivato una [CI GitHub Actions](../dev/sviluppo.md#ci-su-github) per test unitari, controlli di qualità, build del pacchetto e test di integrazione con RabbitMQ reale. È stata anticipata rispetto al passo 8; lo [stato dello sviluppo](../dev/stato.md#ci-di-base-prima-del-passo-2) riporta le verifiche locali e la conferma dell'utente sull'esito positivo su GitHub.
 
 ## Distinzioni da ricordare
 

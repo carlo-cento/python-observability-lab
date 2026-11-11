@@ -8,52 +8,44 @@ Questo è il riferimento operativo per avanzamento, prossimo incremento e decisi
 |---|---|
 | 0 — Base | Python 3.13 con `uv`, pacchetto installabile, lockfile, test, lint e controllo delle docstring |
 | 1 — Messaggio | API, RabbitMQ e worker in Compose; un codice per richiesta; pubblicazione confermata e instradata, ack manuali, persistenza, riconnessione e arresto controllato |
+| 2 — Trace tra processi | SDK OpenTelemetry, Collector e Jaeger in memoria; HTTP instrumentato con FastAPI, span e propagazione AMQP manuali, tempi di consegna e log correlati |
 
-L'elaborazione applicativa è minima: `process_check` registra il codice a livello debug. I log JSON su stdout consentono di seguire il messaggio tramite gli identificativi. Non sono ancora configurati tracing, upstream HTTP, Redis, retry applicativi, DLQ, Elasticsearch o Grafana. L'API OpenTelemetry presente fra le dipendenze transitive di FastAPI non costituisce un'instrumentazione del servizio.
+L'elaborazione applicativa è minima: `process_check` registra il codice a livello debug. Una trace collega HTTP, pubblicazione, consumo e handler; i log JSON su stdout riportano gli ID applicativi e quelli del contesto di tracing valido. Non sono ancora configurati upstream HTTP, Redis, retry applicativi, DLQ, Elasticsearch o Grafana.
 
 ## CI di base prima del passo 2
 
-Predisposto il [workflow GitHub Actions](../.github/workflows/ci.yml) per il repository `carlo-cento/python-observability-lab`: test unitari, Ruff, formattazione, docstring e build del pacchetto in un job; test di integrazione con RabbitMQ reale in un secondo job. L'ambiente usa Python 3.13 e `uv 0.13.7`, con dipendenze dal lockfile. Il broker usa la stessa configurazione Compose del laboratorio.
+Attivo il [workflow GitHub Actions](../.github/workflows/ci.yml) per il repository `carlo-cento/python-observability-lab`: test unitari, Ruff, formattazione, docstring e build del pacchetto in un job; test di integrazione con RabbitMQ reale in un secondo job. L'ambiente usa Python 3.13 e `uv 0.13.7`, con dipendenze dal lockfile. Il broker usa la stessa configurazione Compose del laboratorio.
 
-Il workflow è configurato per push a `main`, pull request e avvio manuale. Prima del passo 2 resta da pubblicarlo e verificare il primo esito di entrambi i job su GitHub. È un anticipo della CI prevista al passo 8; il [collaudo completo dei container](sviluppo.md#collaudo-dei-servizi-in-container) resta locale e il prossimo incremento applicativo non cambia.
+Il workflow è configurato per push a `main`, pull request e avvio manuale. L'8 novembre 2026 l'utente ha confermato il corretto funzionamento della pipeline su GitHub: la verifica iniziale della CI è quindi conclusa. È un anticipo della CI prevista al passo 8; il [collaudo completo dei container](sviluppo.md#collaudo-dei-servizi-in-container) resta locale. I test di tracing rientrano nei job esistenti senza richiedere Collector o Jaeger in CI.
 
-## Prossimo incremento: passo 2
+## Passo 2 completato
 
-Obiettivo: una **trace unica tra richiesta HTTP, pubblicazione AMQP e consumo nel worker**, con OpenTelemetry SDK, Collector e Jaeger con storage in memoria.
+Realizzata la **trace unica tra HTTP, pubblicazione AMQP, consumo e handler**. Il tratto HTTP usa l'instrumentazione ufficiale FastAPI, senza gli span ASGI `send` e `receive`; AMQP usa span manuali e propagatore W3C. Il consumer eredita il producer remoto e ripristina il contesto all'uscita, anche su errore o cancellazione.
 
-1. Scegliere e fissare versioni compatibili di dipendenze e immagini.
-2. Configurare SDK, identità dei servizi, esportazione e shutdown nel ciclo di vita di API e worker.
-3. Aggiungere Collector e Jaeger a Compose; lo storage in memoria non conserva le trace dopo un riavvio.
-4. Rappresentare il tratto HTTP e creare manualmente gli span AMQP. Usare il propagatore OpenTelemetry per iniettare il contesto dello span di pubblicazione negli header ed estrarlo nel callback del worker prima di creare lo span di consumo, limitandone la validità alla consegna corretta.
-5. Mantenere disattivata l'instrumentazione automatica di `aio-pika`, prevista dopo le verifiche del passo 4.
-6. Registrare invio, ricezione e inizio elaborazione; aggiungere test e istruzioni per gli esperimenti.
+Versioni risolte e installate: OpenTelemetry API/SDK/exporter HTTP `1.45.1`, instrumentazione FastAPI e convenzioni `0.66b1`. Collector core `0.165.0` e Jaeger `2.23.0` sono fissati anche tramite digest. Configurazione e timeout sono in [sviluppo locale](sviluppo.md#configurazione).
 
-### Punti del codice e vincoli da preservare
+Provider distinti `api` e `worker`, campionamento completo, batch in background e shutdown fuori dall'event loop. L'importazione dell'API non avvia exporter o thread. Un Collector indisponibile non impedisce il lavoro applicativo; buffer e storage Jaeger restano in memoria e non garantiscono la conservazione delle trace.
 
-| File | Lavoro previsto e attenzioni |
-|---|---|
-| [api.py](../src/observability_lab/api.py) | Gestire il ciclo di vita del tracing e il contesto della richiesta HTTP |
-| [messaging.py](../src/observability_lab/messaging.py) | Creare lo span di pubblicazione e iniettare il contesto prima del publish, preservando gli altri header, incluso `sent_at`, gli identificativi, il timeout, `mandatory` e la gestione dei publisher confirms |
-| [worker.py](../src/observability_lab/worker.py) | Estrarre il contesto e limitarlo al callback; rappresentare consumo ed elaborazione, registrarne gli esiti e chiudere correttamente gli span anche in caso di errore o cancellazione |
-| [settings.py](../src/observability_lab/settings.py), [pyproject.toml](../pyproject.toml), [uv.lock](../uv.lock), [compose.yaml](../compose.yaml) | Aggiungere configurazione e dipendenze del percorso di esportazione |
-| [tests/](../tests/) e documentazione | Verificare identità della trace e relazioni fra span, caso senza header, attesa con backlog e regressioni del passo 1; aggiornare le spiegazioni e gli esperimenti |
+Invio, ricezione, inizio e fine elaborazione sono osservabili nelle trace. La stima invio → ricezione comprende trasporto e attesa nel broker; timestamp invalidi fanno omettere la stima senza scartare il messaggio. Gli [esperimenti](../docs/esperimenti.md#leggere-la-trace-unica) spiegano tempi, controllo negativo e guasto del Collector.
 
-`request_id`, `message_id` e `trace_id` hanno ruoli diversi: il tracing si aggiunge alla correlazione già presente. Quando disponibili, i log devono includere anche `trace_id` e `span_id`. Il trasporto centralizzato dei log resta al passo 7.
+Conservate le garanzie del passo 1 e il contratto HTTP. L'instrumentazione automatica di `aio-pika` rimane disattivata fino alle verifiche del passo 4; il trasporto centralizzato dei log resta al passo 7.
 
-### Criteri di completamento
+## Prossimo incremento: passo 3
 
-- Richiesta HTTP, pubblicazione e consumo compaiono nella stessa trace, con relazioni coerenti e servizi distinguibili.
-- Rimuovendo temporaneamente `traceparent` si ottengono trace scollegate; ripristinandolo il percorso torna unito.
-- Fermando il worker, pubblicando e riavviandolo dopo un intervallo noto, la trace rende leggibile l'attesa prima della ricezione.
-- Restano valide le garanzie del passo 1: `202`/`503`, instradamento, confirms, ack, persistenza, riconnessione e shutdown.
+Obiettivo: aggiungere una **dipendenza HTTP osservabile**, mantenendo un solo codice per richiesta.
 
-L'interpretazione dei tempi e il passaggio successivo all'instrumentazione automatica sono descritti nel [piano](progetto.md). Upstream, cache e dashboard entrano nei rispettivi passi successivi.
+1. Definire il contratto del servizio `upstream`, con latenza ed errori riproducibili.
+2. Spostare `httpx` fra le dipendenze runtime e condividere un `AsyncClient` nel ciclo di vita del worker, con timeout esplicito.
+3. Collegare gli span HTTP client/server alla trace già esistente.
+4. Verificare successo, errore HTTP e timeout: fino al passo 6, il fallimento produce log, span di errore e `reject(requeue=False)`, senza retry applicativi.
+
+Batch, limiti di concorrenza aggiuntivi, cache e dashboard restano nei rispettivi passi della [roadmap](progetto.md#piano-di-realizzazione).
 
 ## Decisioni da prendere quando serviranno
 
 | Quando | Decisione |
 |---|---|
-| Passo 2 | Versioni, configurazione OTLP, rappresentazione degli span e modalità di verifica |
+| Passo 3 | Contratto upstream, comandi per latenza/errori e timeout del client HTTP |
 | Prima del passo 4 | Risposta in caso di pubblicazione parziale del batch, esiti incerti dopo timeout e duplicati alla ripetizione della richiesta |
 | Passo 5 | Forma delle chiavi e TTL della cache, motivati dall'esercizio |
 | Passo 6 | Errori da riprovare, numero di tentativi e attese; idempotenza su `message_id` come esercizio facoltativo |
@@ -103,3 +95,51 @@ Eseguite in locale su Windows, con Python `3.13.17` e `uv 0.13.7`, le verifiche 
 Pytest ha segnalato un avviso di accesso negato alla propria cache locale nella sandbox, senza fallimenti dei test. La build ha richiesto accesso alla rete per il backend `uv_build==0.8.23`; il download è poi riuscito. Non è stato ripetuto il collaudo completo `verify_step1.py`: il suo ultimo esito rimane quello della voce precedente.
 
 Questi sono esiti locali: alla data della verifica il workflow era predisposto nel checkout, con pubblicazione e prima esecuzione su GitHub ancora da verificare. Allineati anche roadmap e glossario, controllati i 131 collegamenti locali della documentazione e rivalidato il workflow con actionlint. I test applicativi non sono stati ripetuti durante questa revisione della documentazione.
+
+### 8 novembre 2026 — conferma della CI su GitHub
+
+L'utente ha confermato il corretto funzionamento della pipeline su GitHub. La pubblicazione e la verifica iniziale della CI non sono più attività pendenti prima del passo 2.
+
+Esito riportato dall'utente, senza ispezione diretta dei log o dell'esecuzione GitHub in questa sessione. Aggiornata la documentazione; non sono stati rieseguiti test locali o collaudi dei container.
+
+### 8 novembre 2026 — completamento del passo 2
+
+Risolte e installate le dipendenze dal lockfile con `uv sync --locked`. Eseguite localmente le verifiche con Python `3.13.17` e `uv 0.13.7`; immagini applicative costruite con Python `3.13.16` e `uv 0.8.23`. Preservate le modifiche documentali già presenti sulla conferma della CI.
+
+Superati:
+
+- **56 test unitari e 7 test di integrazione** con RabbitMQ reale. I nuovi test usano exporter in memoria e provider separati, verificano parent remoto, contesto assente/invalido, isolamento fra callback sovrapposti, errori, cancellazione, timestamp e log. Verificata la costruzione dell'app senza avvio di exporter o thread.
+- Ruff, controllo della formattazione e pydocstyle Google su sorgenti, test e script; build di wheel e archivio sorgente in `dist/`.
+- Validazione Compose, lettura dei digest ufficiali e build delle immagini; controllo dei collegamenti e delle ancore locali della documentazione.
+- `verify_step2.py`: quattro span nella stessa trace, parent e servizi corretti tramite API Jaeger v3, log dell'ack correlato, backlog con worker fermo almeno cinque secondi. Nell'ultimo collaudo invio → ricezione era circa **6,7 secondi**, inclusi ripartenza del consumer e trasporto.
+- Controllo negativo nei container: iniezione temporaneamente rimossa, due trace separate; riga ripristinata e API ricostruita, nuovamente verificata la trace unita. La propagazione è attiva nel codice finale.
+- Guasto del Collector: pubblicazione e ack riusciti, API e worker arrestati con codice `0`; dopo il ripristino è tornata visibile una trace completa. Il collaudo finale è stato ripetuto dopo aver reso statica la risorsa SDK per evitare i thread dei detector all'importazione.
+- Regressioni di `verify_step1.py`: flusso HTTP fino all'ack, persistenza dopo riavvio e ricreazione di RabbitMQ con lo stesso volume, `503` entro il timeout, riconnessione degli stessi processi e arresto regolare.
+
+Alla verifica finale erano attivi **API, worker, RabbitMQ, Collector e Jaeger**, con RabbitMQ healthy. API `/docs`, console RabbitMQ e UI Jaeger rispondevano HTTP `200`; la coda aveva zero messaggi pronti, zero senza ack e un consumer. Conservato il volume esistente e usati i default, senza creare `.env`.
+
+Questi sono esiti locali della nuova implementazione; non è stata ispezionata una nuova esecuzione GitHub Actions in questa sessione. Lo storage Jaeger rimane in memoria. Il prossimo incremento è il passo 3, senza anticipare batch, cache o retry.
+
+### 8 novembre 2026 — correzione dell'attributo AMQP
+
+Corretto il rilievo P3 della review: producer e consumer emettono `messaging.system=rabbitmq`, secondo le convenzioni OpenTelemetry `0.66b1`, al posto di `messaging.system.name`. Aggiornata la [guida alla messaggistica](../docs/messaggistica.md#elaborazione-e-ack-manuale).
+
+Rieseguiti e superati `uv sync --locked`, **56 test unitari e 7 di integrazione** con RabbitMQ reale, Ruff e controllo della formattazione sui due file modificati. Una verifica con exporter in memoria ha confrontato gli attributi di entrambi gli span con la costante delle convenzioni installate, confermando anche l'assenza della vecchia chiave. Usata la cache uv nel workspace e disattivata la cache pytest per evitare i limiti di accesso della sandbox.
+
+Non sono stati rieseguiti build o collaudi dei container: i relativi esiti restano quelli della voce precedente.
+
+### 8 novembre 2026 — correzione dello shutdown del tracing
+
+Corretto il rilievo P2 della review: lo shutdown del provider usa un thread daemon dedicato, mentre l'executor di asyncio attende soltanto un `join` limitato a cinque secondi. Alla scadenza viene registrato `tracing_shutdown_timeout`; il processo può uscire perdendo le trace residue. Gli errori dello shutdown completato continuano a essere propagati al chiamante. P3 resta corretto, con `messaging.system=rabbitmq` in producer e consumer.
+
+Il nuovo test in sottoprocesso ha riprodotto il difetto prima della correzione, superando il limite esterno di dodici secondi con export bloccato. Dopo la correzione il processo esce al termine dell'attesa di cinque secondi; un secondo test verifica la propagazione di un errore di chiusura. Rieseguiti e superati `uv sync --locked`, **58 test unitari e 7 di integrazione** con RabbitMQ reale, Ruff, formattazione e pydocstyle Google su sorgenti, test e script. Usata la cache uv nel workspace e disattivata la cache pytest.
+
+Aggiornate guida di architettura, configurazione e sintesi del README. Non sono stati ripetuti build, collaudi dei container o verifiche GitHub Actions: i relativi esiti restano quelli già registrati per il completamento del passo 2.
+
+### 11 novembre 2026 — verifiche per il commit del passo 2
+
+Riallineato l'ambiente con `uv sync --locked`: confermate le 54 dipendenze del lockfile, con Python `3.13.17` e `uv 0.13.7`. Superati **58 test unitari**, Ruff, controllo della formattazione e pydocstyle Google su sorgenti, test e script. Disattivata la cache pytest per evitare i limiti di accesso della sandbox.
+
+Superate anche la validazione della configurazione Compose e la build di wheel e archivio sorgente in `dist/`. La build ha richiesto accesso alla rete per scaricare il backend fissato `uv_build==0.8.23`, assente nella cache disponibile. Allineata al passo 2 la frase introduttiva del glossario e aggiornata la sintesi del README distinguendo le verifiche odierne dagli esiti precedenti.
+
+Non rieseguiti i **7 test di integrazione** né i collaudi dei container: Docker non era avviato e il daemon non era raggiungibile. I relativi esiti restano quelli dell'8 novembre; l'ultimo collaudo completo dei container precede le correzioni della review. Non è stata verificata una nuova esecuzione GitHub Actions.

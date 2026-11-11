@@ -8,7 +8,7 @@ import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 import aio_pika
@@ -20,10 +20,13 @@ from aio_pika.abc import (
 )
 from aio_pika.exceptions import AMQPError, DeliveryError, PublishError
 from aiormq import spec
+from opentelemetry.trace import NoOpTracer, SpanKind, Tracer
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from observability_lab.contracts import CheckRequested
 from observability_lab.logging import log_event
 from observability_lab.settings import Settings
+from observability_lab.tracing import record_failure
 
 logger = logging.getLogger(__name__)
 TRANSPORT_ERRORS = (AMQPError, ConnectionError, OSError, RuntimeError, TimeoutError)
@@ -125,6 +128,7 @@ class Broker:
         exchange: Destinazione delle pubblicazioni dell'API.
         queue: Sorgente dei messaggi consumati dal worker.
         settings: Configurazione usata per nomi, timeout e riconnessione.
+        tracer: Tracer del servizio; in assenza di SDK non registra span.
     """
 
     connection: AbstractRobustConnection
@@ -132,6 +136,7 @@ class Broker:
     exchange: AbstractRobustExchange
     queue: AbstractRobustQueue
     settings: Settings
+    tracer: Tracer = field(default_factory=NoOpTracer)
 
     async def publish(
         self, check: CheckRequested, request_id: str, message_id: str
@@ -155,34 +160,55 @@ class Broker:
             PublicationFailed: Instradamento, conferma o trasporto falliti
                 oppure non accertabili entro il timeout.
         """
-        try:
-            # Il timeout esterno copre anche ready(), che può attendere il recupero.
-            async with asyncio.timeout(self.settings.operation_timeout):
-                await self.channel.ready()
-                message = build_message(check, request_id, message_id)
-                # Un confirm può arrivare anche senza coda: mandatory fa emergere
-                # il ritorno del messaggio tramite on_return_raises.
-                result = await self.exchange.publish(
-                    message,
-                    routing_key=self.settings.routing_key,
-                    mandatory=True,
-                    timeout=self.settings.operation_timeout,
-                )
-                if not isinstance(result, spec.Basic.Ack):
-                    raise PublicationFailed("missing_confirmation")
-        except PublishError as exc:
-            raise PublicationFailed("unroutable") from exc
-        except DeliveryError as exc:
-            raise PublicationFailed("negative_confirmation") from exc
-        # Dopo un timeout non sappiamo se il broker abbia ricevuto il messaggio.
-        except TimeoutError as exc:
-            raise PublicationFailed("confirmation_timeout") from exc
-        except TRANSPORT_ERRORS as exc:
-            raise PublicationFailed("connection_lost") from exc
+        with self.tracer.start_as_current_span(
+            f"publish {self.settings.exchange_name}",
+            kind=SpanKind.PRODUCER,
+            attributes={
+                "messaging.system": "rabbitmq",
+                "messaging.destination.name": self.settings.exchange_name,
+                "messaging.operation.type": "send",
+                "messaging.rabbitmq.destination.routing_key": self.settings.routing_key,
+                "messaging.message.id": message_id,
+                "lab.request_id": request_id,
+            },
+        ) as span:
+            try:
+                # Il timeout esterno copre anche ready(), che attende il recupero.
+                async with asyncio.timeout(self.settings.operation_timeout):
+                    await self.channel.ready()
+                    message = build_message(check, request_id, message_id)
+                    TraceContextTextMapPropagator().inject(message.headers)
+                    span.set_attribute("lab.sent_at", message.headers["sent_at"])
+                    span.add_event("message_sent")
+                    # Mandatory fa emergere un ritorno anche con confirm positivo.
+                    result = await self.exchange.publish(
+                        message,
+                        routing_key=self.settings.routing_key,
+                        mandatory=True,
+                        timeout=self.settings.operation_timeout,
+                    )
+                    if not isinstance(result, spec.Basic.Ack):
+                        raise PublicationFailed("missing_confirmation")
+            except PublishError as exc:
+                raise PublicationFailed("unroutable") from exc
+            except DeliveryError as exc:
+                raise PublicationFailed("negative_confirmation") from exc
+            # Dopo un timeout non sappiamo se il broker abbia ricevuto il messaggio.
+            except TimeoutError as exc:
+                raise PublicationFailed("confirmation_timeout") from exc
+            except TRANSPORT_ERRORS as exc:
+                raise PublicationFailed("connection_lost") from exc
+            except asyncio.CancelledError as exc:
+                record_failure(span, exc)
+                raise
+            else:
+                span.set_attribute("lab.outcome", "success")
 
 
 @asynccontextmanager
-async def open_broker(settings: Settings, service: str) -> AsyncGenerator[Broker]:
+async def open_broker(
+    settings: Settings, service: str, *, tracer: Tracer | None = None
+) -> AsyncGenerator[Broker]:
     """Apre le risorse AMQP e le chiude all'uscita dal contesto.
 
     Un errore nel primo tentativo interrompe l'avvio; dopo una connessione
@@ -192,6 +218,7 @@ async def open_broker(settings: Settings, service: str) -> AsyncGenerator[Broker
     Args:
         settings: URL AMQP, nomi della topologia e tempi di attesa.
         service: Nome del processo mostrato nei log e nella connessione AMQP.
+        tracer: Tracer esplicito del servizio, oppure un tracer senza registrazione.
 
     Yields:
         Risorse del servizio, valide fino all'uscita da ``async with``.
@@ -240,7 +267,9 @@ async def open_broker(settings: Settings, service: str) -> AsyncGenerator[Broker
         connection.close_callbacks.add(on_closed)
         connection.reconnect_callbacks.add(on_reconnected)
         log_event(logger, "broker_connected", "success", service=service)
-        yield Broker(connection, channel, exchange, queue, settings)
+        yield Broker(
+            connection, channel, exchange, queue, settings, tracer or NoOpTracer()
+        )
     finally:
         if connection is not None:
             try:

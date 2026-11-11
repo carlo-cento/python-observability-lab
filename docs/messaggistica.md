@@ -33,10 +33,11 @@ Si pubblica sull'exchange; il binding determina l'instradamento alla coda; il wo
 | `message_id` | Identificativo della pubblicazione |
 | `correlation_id` | Il `request_id` HTTP |
 | Header `sent_at` | Istante UTC registrato alla costruzione del messaggio, prima del publish |
+| Header `traceparent` / eventuale `tracestate` | Contesto W3C dello span di pubblicazione, aggiunto senza sostituire gli altri header |
 | `delivery_mode` | Persistente |
 | `type` | `check.requested` |
 
-Il contratto applicativo e i metadati di trasporto rimangono separati. Al momento non viene trasportato `traceparent`.
+Il contratto applicativo e i metadati di trasporto rimangono separati. `traceparent` viene scritto dal propagatore OpenTelemetry mentre è corrente lo span producer; il suo span ID diventa il parent remoto del consumer. Gli ID applicativi restano invariati.
 
 ## Che cosa garantisce il 202
 
@@ -66,12 +67,22 @@ Il worker usa `prefetch_count=1` e `no_ack=False`: per questo consumer c'è al m
 
 Il callback segue questa sequenza:
 
-1. Registra `message_received`, con identificativi e flag `redelivered`.
-2. Valida il body con `CheckRequested` e chiama `process_check`.
+1. Registra l'istante di ricezione, estrae il contesto AMQP e apre lo span consumer; emette `message_received`, con identificativi e flag `redelivered`.
+2. Valida il body con `CheckRequested`, registra l'inizio elaborazione e chiama `process_check` dentro uno span interno.
 3. In caso di successo registra `message_processed`, invia l'ack e registra `message_acked`.
 4. In caso di input invalido o errore dell'handler registra `processing_failed`, invia `reject(requeue=False)` e registra `message_rejected`.
 
 L'handler minimo registra il codice a livello debug, normalmente non visibile con il livello INFO. Gli eventi del callback consentono comunque di osservare il consumo. `message_acked` indica che l'invio dell'ack è riuscito; se ack o reject falliscono durante il trasporto, il worker registra `settlement_uncertain` e non riusa il delivery tag su un nuovo canale.
+
+Lo span consumer rimane aperto fino al settlement. Gli errori di validazione, handler e settlement vengono registrati anche quando il codice li intercetta; la cancellazione chiude gli span di elaborazione e consumo con esito di errore e lascia la consegna senza ack/reject. Il contesto precedente viene ripristinato all'uscita dal callback.
+
+Producer e consumer identificano RabbitMQ con l'attributo standard `messaging.system=rabbitmq`, utilizzabile per filtrare gli span AMQP.
+
+## Leggere i tempi
+
+Il consumer riporta `lab.sent_at`, `lab.received_at` e `lab.delivery_latency_ms`. Gli eventi `processing_started` e `processing_finished` delimitano l'elaborazione; `lab.worker_wait_ms` misura ricezione → inizio handler e comprende oggi la validazione. Con prefetch uno e senza attesa per slot aggiuntivi questa fase è normalmente breve.
+
+Invio → ricezione comprende rete e attesa nel broker: **non misura isolatamente il tempo in coda**. Il confronto richiede orologi allineati; una latenza negativa viene mantenuta per rendere visibile un possibile disallineamento. `sent_at` assente, non testuale, invalido o senza fuso orario fa omettere la stima, senza impedire elaborazione e ack.
 
 ## Riconsegna ed errori
 
@@ -83,6 +94,6 @@ La riconsegna del broker e il retry applicativo hanno cause diverse: il primo pu
 
 ## Leggere i log
 
-Gli eventi applicativi sono JSON su stdout, con timestamp UTC, servizio, livello, evento ed esito. Richiesta, messaggio, codice e `redelivered` sono inclusi quando disponibili. `request_id` e `message_id` permettono di collegare manualmente pubblicazione e consumo; `trace_id` e `span_id` arriveranno con il tracing.
+Gli eventi applicativi sono JSON su stdout, con timestamp UTC, servizio, livello, evento ed esito. Richiesta, messaggio, codice e `redelivered` sono inclusi quando disponibili. `request_id` e `message_id` identificano richiesta e messaggio; `trace_id` e `span_id` identificano trace e operazione corrente. Gli ID del tracing sono esadecimali, rispettivamente di 32 e 16 caratteri; fuori da un contesto valido vengono omessi.
 
 I log dei processi possono essere intercalati: il consumo può essere già iniziato quando l'API registra `message_published`. Per una prova guidata, seguire il [primo esperimento](esperimenti.md#seguire-una-richiesta).

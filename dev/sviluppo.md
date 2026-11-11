@@ -55,11 +55,11 @@ Su un nuovo checkout o dopo un cambio di macchina, seguire questa sequenza prima
 
 1. Riallineare l'ambiente con la [procedura di installazione](#prerequisiti-e-installazione) ed eseguire i [controlli locali](#controlli-locali).
 2. Avviare i servizi, seguire una [richiesta fino all'ack dello stesso `message_id`](../docs/esperimenti.md#seguire-una-richiesta), eseguire test di integrazione e collaudo dei container secondo le [condizioni d'uso](#test-e-collaudo).
-3. Risolvere eventuali problemi della base prima di introdurre OpenTelemetry o altre funzionalità. Verificare in [stato.md](stato.md) l'ambito del prossimo passo.
+3. Risolvere eventuali problemi della base prima di introdurre altre funzionalità. Verificare in [stato.md](stato.md) l'ambito del prossimo passo.
 
 ## Avvio dei servizi
 
-API, worker e RabbitMQ girano in container separati. API e worker usano la stessa immagine Python; non occorre avviare FastAPI sul computer. `uv` serve localmente per test, lint e build.
+API, worker, RabbitMQ, Collector e Jaeger girano in container separati. API e worker usano la stessa immagine Python; non occorre avviare FastAPI sul computer. `uv` serve localmente per test, lint e build.
 
 ```sh
 docker compose config --quiet
@@ -76,6 +76,8 @@ Il primo avvio scarica immagini e dipendenze. Compose attende il healthcheck di 
 | Console RabbitMQ | [localhost:15672](http://localhost:15672), credenziali locali `lab` / `lab` |
 | AMQP per i test locali | `127.0.0.1:5672` |
 | AMQP nei container applicativi | `rabbitmq:5672` |
+| Jaeger UI | [localhost:16686](http://localhost:16686) |
+| OTLP HTTP sul computer | `127.0.0.1:4318/v1/traces` |
 
 Le porte sono pubblicate solo su localhost. Nei container `localhost` indica il container stesso; il worker non espone una porta HTTP. Per inviare una richiesta e seguirla fino all'ack, usare gli [esperimenti guidati](../docs/esperimenti.md).
 
@@ -96,12 +98,21 @@ I default consentono l'avvio senza creare file locali. Per personalizzarli, copi
 | `LAB_API_PORT` | `8000` | Porta HTTP sul computer |
 | `LAB_AMQP_PORT` | `5672` | Porta AMQP sul computer |
 | `LAB_MANAGEMENT_PORT` | `15672` | Porta della console RabbitMQ sul computer |
+| `LAB_OTLP_TRACES_ENDPOINT` locale | `http://127.0.0.1:4318/v1/traces` | URL HTTP completo dell'exporter; Compose usa `http://otel-collector:4318/v1/traces` |
+| `LAB_OTLP_HTTP_PORT` | `4318` | Porta OTLP pubblicata dal Collector sul computer |
+| `LAB_JAEGER_PORT` | `16686` | Porta della UI e dell'API di lettura Jaeger sul computer |
 
 Se si cambiano porta AMQP o credenziali, aggiornare anche l'URL dei test locali. Per questo laboratorio usare credenziali semplici, senza caratteri riservati negli URL. Cambiare le credenziali iniziali non modifica gli utenti di un volume RabbitMQ già esistente.
 
 I nomi di exchange, coda e routing key sono definiti in `Settings`; i valori predefiniti e la topologia sono spiegati nella [guida alla messaggistica](../docs/messaggistica.md#topologia-e-contenuto-amqp).
 
-Compose concede 15 secondi ad API e worker per l'arresto, 30 a RabbitMQ. Se si aumentano i timeout di shutdown o chiusura AMQP, adeguare anche `stop_grace_period`. I processi Python ricevono direttamente SIGTERM, senza una shell intermedia.
+Compose concede 20 secondi ad API e worker per l'arresto, 30 a RabbitMQ. Il tracing configura un timeout HTTP di due secondi, che non impone una durata totale della risposta se continuano ad arrivare dati. Lo shutdown attende per cinque secondi un thread daemon dedicato; alla scadenza registra `tracing_shutdown_timeout` e consente l'uscita del processo, rinunciando alle trace residue. L'executor di asyncio esegue soltanto questa attesa limitata. Se si aumentano i timeout, adeguare anche `stop_grace_period`. I processi Python ricevono direttamente SIGTERM, senza una shell intermedia.
+
+L'export usa HTTP/protobuf con `BatchSpanProcessor`, batch e coda di 256 span e invio ogni secondo. I servizi registrano tutte le trace; non configurano esportazione di metriche o log. Collector e Jaeger non sono prerequisiti per aprire il broker: un guasto della telemetria può perdere trace ma non deve impedire pubblicazione e consumo. I buffer e lo storage Jaeger sono in memoria.
+
+Le versioni fissate sono OpenTelemetry API/SDK/exporter HTTP `1.45.1`, instrumentazione FastAPI `0.66b1`, Collector core `0.165.0` e Jaeger `2.23.0`. SDK e instrumentazione richiedono entrambi le convenzioni `0.66b1`; non aggiornare isolatamente questi pacchetti. La configurazione del Collector è in [config/otel-collector.yaml](../config/otel-collector.yaml).
+
+Se si cambia `LAB_OTLP_HTTP_PORT`, adeguare l'endpoint dei processi Python locali; quello interno di Compose resta invariato. Dopo un riavvio di Jaeger occorre generare nuove trace.
 
 ## Test e collaudo
 
@@ -115,7 +126,7 @@ uv run --locked pydocstyle --convention=google src tests scripts
 uv build
 ```
 
-I test predefiniti non richiedono Docker; quelli marcati `integration` sono esclusi per default. Coprono pacchetto installato, contratti, pubblicazione e cause di fallimento, timeout, metadati, ordine handler → ack, reject, esiti incerti e shutdown.
+I test predefiniti non richiedono Docker; quelli marcati `integration` sono esclusi per default. Coprono pacchetto installato, contratti, pubblicazione e cause di fallimento, timeout, metadati, ordine handler → ack, reject, esiti incerti e shutdown. Le trace usano provider locali e un exporter in memoria: verificano parent, identità dei servizi, isolamento del contesto, timestamp invalidi, log correlati, cancellazione e ciclo di vita dell'exporter senza accedere alla rete. Un test in sottoprocesso verifica l'uscita effettiva dopo il budget di shutdown anche con export bloccato; un altro controlla la propagazione degli errori di chiusura.
 
 Il [test del pacchetto](../tests/test_package.py) verifica che `observability_lab` sia importabile e che siano presenti i metadati della distribuzione installata. La struttura `src/` e la modalità `importlib` di pytest richiedono l'installazione del pacchetto senza aggiungere `src/` a `PYTHONPATH`. La build produce wheel e archivio sorgente in `dist/`. Ambienti, cache e artefatti generati sono esclusi da Git tramite [.gitignore](../.gitignore); il lockfile va versionato.
 
@@ -132,7 +143,7 @@ Entrambi installano `uv 0.13.7`, Python dalla `.python-version` e le dipendenze 
 
 Il broker riusa immagine, credenziali locali e healthcheck di [compose.yaml](../compose.yaml), senza secret aggiuntivi. In caso di errore vengono mostrati i suoi log; al termine il job rimuove container, rete e volume del runner temporaneo. Questa pulizia è specifica della CI: in locale conservare il volume come descritto nelle [procedure di arresto](#arresto-e-modifiche-al-codice).
 
-La build verifica il pacchetto Python. La build Docker e `scripts/verify_step1.py` restano nel [collaudo locale completo](#collaudo-dei-servizi-in-container). Dopo la pubblicazione del workflow, verificare entrambi i job nella scheda Actions; predisporre il file non attesta ancora un'esecuzione riuscita su GitHub.
+La build verifica il pacchetto Python. La build Docker e gli script `verify_step1.py` e `verify_step2.py` restano nel [collaudo locale completo](#collaudo-dei-servizi-in-container). I nuovi test del tracing rientrano nei job esistenti: in CI non occorrono Collector o Jaeger. Per ogni esecuzione, verificare entrambi i job nella scheda Actions. La conferma dell'esito iniziale su GitHub è registrata nello [stato dello sviluppo](stato.md#8-novembre-2026--conferma-della-ci-su-github).
 
 ### Integrazione con RabbitMQ
 
@@ -141,13 +152,14 @@ docker compose up -d rabbitmq
 uv run --locked pytest -m integration
 ```
 
-Questi test esercitano il confine HTTP dell'app in processo tramite ASGI e RabbitMQ reale. Usano exchange e code con nomi unici, eliminati alla fine senza modificare la coda del laboratorio. Coprono flusso fino all'ack, pubblicazione con worker fermo, mancato instradamento, body invalido e riconsegna.
+Questi test esercitano il confine HTTP dell'app in processo tramite ASGI e RabbitMQ reale. Usano exchange e code con nomi unici, eliminati alla fine senza modificare la coda del laboratorio. Coprono flusso fino all'ack, pubblicazione con worker fermo, mancato instradamento, body invalido e riconsegna. Due prove usano connessioni e provider separati per API e worker, verificando stessa trace e parent remoto con propagazione attiva, nuova trace nel worker senza inject.
 
 ### Collaudo dei servizi in container
 
 ```sh
 docker compose up --build -d
 uv run --locked python scripts/verify_step1.py
+uv run --locked python -u scripts/verify_step2.py
 ```
 
 Lo script [verify_step1.py](../scripts/verify_step1.py) **interrompe temporaneamente i servizi**. Eseguirlo senza altre richieste in corso, partendo dalla coda vuota e con i timeout predefiniti: la prova a broker spento attende una risposta entro 7 secondi, coerente con il timeout operativo di 5 secondi.
@@ -155,6 +167,8 @@ Lo script [verify_step1.py](../scripts/verify_step1.py) **interrompe temporaneam
 Verifica il flusso HTTP fino all'ack nel worker, la persistenza dopo riavvio e dopo ricreazione del broker con lo stesso volume, il `503` a broker spento, il recupero senza cambiare container o istante di avvio dei processi applicativi e lo shutdown con codice di uscita `0`.
 
 Conserva il volume e tenta di ripristinare i servizi anche in caso di errore. Controlla separatamente il log di ack dell'ID atteso e lo stato della coda. Durante la prova non consumare messaggi dalla console. Per capire le singole osservazioni, leggere gli [esperimenti](../docs/esperimenti.md).
+
+Anche [verify_step2.py](../scripts/verify_step2.py) **interrompe temporaneamente i servizi** e richiede coda vuota, un consumer, topologia e timeout predefiniti, senza richieste concorrenti. Verifica quattro span, parent e servizi tramite l'API Jaeger v3, collegamento ai log, backlog con worker fermo almeno cinque secondi, pubblicazione e ack con Collector spento, uscita di API/worker con codice zero e recupero del tracing. Non rimuove container o volume RabbitMQ. La modalità `--expect-disconnected` serve soltanto al [controllo negativo guidato](../docs/esperimenti.md#interrompere-e-ripristinare-la-propagazione).
 
 ## Arresto e modifiche al codice
 
@@ -202,3 +216,6 @@ Le convenzioni per docstring e commenti e le regole di manutenzione dei document
 | Modifiche ai sorgenti invisibili nei container | Ricostruire l'immagine con `docker compose up --build -d` |
 | `202` senza un risultato consultabile | Cercare il `message_id` fino a `message_acked`; oggi l'handler è minimo |
 | `503` con timeout | Cercare gli ID nei log: il broker potrebbe aver ricevuto il messaggio |
+| Trace assenti | Log del Collector, endpoint completo `/v1/traces`, attesa dei batch e stato di Jaeger |
+| Trace API e worker separate | Header `traceparent` e iniezione mentre è corrente il producer |
+| Trace scomparse dopo restart di Jaeger | Lo storage è in memoria; inviare una nuova richiesta |

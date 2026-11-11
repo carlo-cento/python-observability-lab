@@ -6,22 +6,28 @@ del worker avviene successivamente.
 
 import logging
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import cast
 from uuid import uuid4
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
+from opentelemetry import trace
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+from opentelemetry.trace import TracerProvider
 
 from observability_lab.contracts import CheckAccepted, CheckRequested
 from observability_lab.logging import configure_logging, log_event
 from observability_lab.messaging import Broker, PublicationFailed, open_broker
 from observability_lab.settings import Settings
+from observability_lab.tracing import create_provider, export_traces
 
 logger = logging.getLogger(__name__)
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None, *, tracer_provider: TracerProvider | None = None
+) -> FastAPI:
     """Crea l'applicazione senza aprire subito la connessione AMQP.
 
     Il lifespan apre una connessione condivisa all'avvio e la chiude allo
@@ -29,11 +35,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     Args:
         settings: Configurazione da usare, oppure valori letti dall'ambiente.
+        tracer_provider: Provider esterno per i test; il chiamante ne gestisce
+            processor e chiusura. Se omesso, il lifespan gestisce l'export OTLP.
 
     Returns:
         Applicazione FastAPI con il percorso ``POST /checks`` registrato.
     """
     settings = settings or Settings()
+    provider = tracer_provider or create_provider("api")
+    tracer = provider.get_tracer(__name__)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
@@ -49,7 +59,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             Il controllo a FastAPI mentre l'applicazione serve richieste.
         """
         configure_logging("api")
-        async with open_broker(settings, "api") as broker:
+        async with AsyncExitStack() as stack:
+            if tracer_provider is None:
+                await stack.enter_async_context(export_traces(provider, settings))
+            broker = await stack.enter_async_context(
+                open_broker(settings, "api", tracer=tracer)
+            )
             application.state.broker = broker
             yield
 
@@ -76,6 +91,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "message_id": str(message_id),
             "code": check.code,
         }
+        span = trace.get_current_span()
+        span.set_attributes(
+            {"lab.request_id": str(request_id), "messaging.message.id": str(message_id)}
+        )
         try:
             # State restituisce Any; il lifespan vi ha salvato un Broker.
             broker = cast(Broker, application.state.broker)
@@ -94,6 +113,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         log_event(logger, "message_published", "success", **fields)
         return CheckAccepted(request_id=request_id, message_id=message_id)
 
+    FastAPIInstrumentor.instrument_app(
+        application, tracer_provider=provider, exclude_spans=["send", "receive"]
+    )
     return application
 
 

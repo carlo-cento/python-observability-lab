@@ -4,12 +4,12 @@ I valori possono arrivare dall'ambiente, dal file ``.env`` o dai default
 del modello; gli override seguono la precedenza di Pydantic Settings.
 """
 
-from pydantic import Field, SecretStr
+from pydantic import Field, HttpUrl, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    """Raccoglie i parametri necessari per comunicare con RabbitMQ.
+    """Raccoglie i parametri per RabbitMQ e l'esportazione delle trace.
 
     Le variabili ``LAB_`` sovrascrivono il file ``.env`` e i default.
     I nomi della topologia non possono essere vuoti e i tempi devono
@@ -24,6 +24,7 @@ class Settings(BaseSettings):
         operation_timeout: Tempo massimo per le operazioni AMQP, in secondi.
         reconnect_interval: Intervallo tra i tentativi di recupero, in secondi.
         shutdown_timeout: Tempo concesso al worker per drenare, in secondi.
+        otlp_traces_endpoint: URL HTTP completo del ricevitore OTLP delle trace.
     """
 
     model_config = SettingsConfigDict(
@@ -38,3 +39,4 @@ class Settings(BaseSettings):
     operation_timeout: float = Field(default=5, gt=0)
     reconnect_interval: float = Field(default=2, gt=0)
     shutdown_timeout: float = Field(default=5, gt=0)
+    otlp_traces_endpoint: HttpUrl = HttpUrl("http://127.0.0.1:4318/v1/traces")

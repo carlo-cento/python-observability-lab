@@ -5,13 +5,28 @@ from unittest.mock import AsyncMock
 
 import pytest
 from aiormq import spec
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from observability_lab.messaging import Broker
 from observability_lab.settings import Settings
+from observability_lab.tracing import create_provider
 
 
 @pytest.fixture
-def broker() -> Broker:
+def tracing():
+    """Crea provider distinti e un exporter condiviso, senza rete o globali."""
+    exporter = InMemorySpanExporter()
+    providers = {service: create_provider(service) for service in ("api", "worker")}
+    for provider in providers.values():
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+    yield providers, exporter
+    for provider in providers.values():
+        provider.shutdown()
+
+
+@pytest.fixture
+def broker(tracing) -> Broker:
     """Restituisce risorse AMQP simulate, con conferma positiva di default."""
     return Broker(
         connection=SimpleNamespace(),
@@ -21,6 +36,7 @@ def broker() -> Broker:
             consume=AsyncMock(return_value="test"), cancel=AsyncMock()
         ),
         settings=Settings(_env_file=None),
+        tracer=tracing[0]["api"].get_tracer("test"),
     )
 
 
@@ -32,6 +48,7 @@ def message() -> SimpleNamespace:
         correlation_id="request-1",
         message_id="message-1",
         redelivered=False,
+        headers={},
         ack=AsyncMock(),
         reject=AsyncMock(),
     )

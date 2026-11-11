@@ -6,6 +6,8 @@ import sys
 from datetime import UTC, datetime
 from typing import Any
 
+from opentelemetry import trace
+
 
 class EventFormatter(logging.Formatter):
     """Formatta ogni record con servizio, istante UTC e campi dell'evento."""
@@ -17,6 +19,15 @@ class EventFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         """Restituisce JSON con i campi applicativi o il messaggio della libreria."""
+        context = trace.get_current_span().get_span_context()
+        trace_fields = (
+            {
+                "trace_id": format(context.trace_id, "032x"),
+                "span_id": format(context.span_id, "016x"),
+            }
+            if context.is_valid
+            else {}
+        )
         return json.dumps(
             {
                 "timestamp": datetime.fromtimestamp(record.created, UTC).isoformat(),
@@ -24,6 +35,7 @@ class EventFormatter(logging.Formatter):
                 "level": record.levelname,
                 "event": record.getMessage(),
                 **getattr(record, "event_fields", {}),
+                **trace_fields,
             },
             ensure_ascii=False,
         )
