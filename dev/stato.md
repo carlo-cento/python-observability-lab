@@ -151,3 +151,15 @@ Confrontati README, roadmap, istruzioni di sviluppo e guida con sorgenti, test, 
 Rieseguiti e superati `uv sync --locked`, **58 test unitari**, Ruff, controllo della formattazione e pydocstyle Google su sorgenti, test e script, con Python `3.13.17` e `uv 0.13.7`. Usata la cache uv nel workspace e disattivata la cache pytest. Superate la validazione Compose e la verifica dei **140 collegamenti locali**, inclusi **52 riferimenti ad ancore**, nei 10 file Markdown versionati.
 
 Il daemon Docker non è raggiungibile: non sono stati rieseguiti test di integrazione o collaudi dei container. Non sono state ripetute build del pacchetto o delle immagini, né verifiche su GitHub Actions. Per ciascuna di queste prove restano validi soltanto gli esiti e i limiti già registrati nelle voci precedenti.
+
+### 11 novembre 2026 — correzione del test di riconsegna in CI
+
+Il log GitHub Actions fornito dall'utente riporta **6 test di integrazione superati, 1 fallito e 1 errore di teardown**. Il test `test_unacked_delivery_returns_after_connection_loss` leggeva la coda subito dopo la chiusura della prima connessione: `basic.get` può rispondere `QueueEmpty` prima della riaccodatura, anche con `timeout=5`. Il messaggio rimasto in coda impediva poi la cancellazione con il vincolo predefinito `if_empty=True`.
+
+La prova ora attende la riconsegna con un consumer e timeout esplicito, conservando le verifiche su `message_id` e `redelivered` e l'ack finale. La fixture elimina le proprie risorse uniche anche in presenza di messaggi o consumer residui. Le [istruzioni di integrazione](sviluppo.md#integrazione-con-rabbitmq) spiegano la differenza tra timeout dell'operazione e attesa di un messaggio.
+
+Rieseguiti e superati `uv sync --locked`, **58 test unitari e 7 test di integrazione con RabbitMQ reale**, Ruff, formattazione e pydocstyle Google su sorgenti, test e script. Ambiente locale Windows con Python `3.13.17` e `uv 0.13.7`; usata la cache uv nel workspace e disattivata la cache pytest. Avviati Docker Desktop e RabbitMQ con attesa del healthcheck, conservando il volume del laboratorio. Validata anche la configurazione Compose.
+
+Il test di riconsegna corretto è stato inoltre eseguito in **20 processi pytest consecutivi**, tutti con esito positivo, per verificare la stabilità rispetto al timing.
+
+Non sono stati ripetuti build o collaudi completi dei container. La correzione è verificata localmente; una nuova esecuzione GitHub Actions resta da verificare dopo il push.

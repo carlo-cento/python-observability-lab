@@ -19,11 +19,11 @@ flowchart LR
 - Sono implementati log JSON, persistenza dei messaggi in attesa, riconnessione e arresto controllato.
 - Una trace collega HTTP, pubblicazione, consumo e handler; OpenTelemetry Collector la invia a Jaeger con storage in memoria. I log includono `trace_id` e `span_id` quando disponibili.
 - Sono disponibili test unitari, test di integrazione, lint e un collaudo dei container.
-- È attiva una [CI GitHub Actions](dev/sviluppo.md#ci-su-github) per test, controlli di qualità e build; l'esito positivo su GitHub è stato confermato dall'utente.
+- È attiva una [CI GitHub Actions](dev/sviluppo.md#ci-su-github) per test, controlli di qualità e build.
 
 L'handler oggi registra soltanto il codice. Il **prossimo incremento è il passo 3**, con una dipendenza HTTP a latenza ed errori controllabili. La propagazione AMQP resta manuale fino alle verifiche del passo 4.
 
-L'**11 novembre 2026** sono stati superati **58 test unitari**, controlli di qualità e build del pacchetto. I **7 test di integrazione** e il collaudo completo dei container restano documentati all'**8 novembre 2026**; quest'ultimo precede le correzioni della review. Dettagli e decisioni aperte sono in [dev/stato.md](dev/stato.md).
+L'**11 novembre 2026** sono stati superati **58 test unitari**, **7 test di integrazione con RabbitMQ reale** e i controlli di qualità. Date, risultati della build, limiti dei collaudi dei container e stato della CI sono in [dev/stato.md](dev/stato.md).
 
 ## Avvio rapido
 

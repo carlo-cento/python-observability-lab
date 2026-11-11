@@ -25,7 +25,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 @pytest_asyncio.fixture
 async def real_broker(tracing):
-    """Crea exchange/coda unici e li elimina alla fine, senza toccare il laboratorio."""
+    """Crea risorse uniche del test e le elimina anche se restano messaggi."""
     suffix = uuid4().hex
     settings = Settings(
         exchange_name=f"lab.tests.{suffix}", queue_name=f"lab.tests.{suffix}.worker"
@@ -37,7 +37,11 @@ async def real_broker(tracing):
             yield broker
         finally:
             async with asyncio.timeout(settings.operation_timeout):
-                await broker.queue.delete(timeout=settings.operation_timeout)
+                await broker.queue.delete(
+                    if_unused=False,
+                    if_empty=False,
+                    timeout=settings.operation_timeout,
+                )
                 await broker.exchange.delete(timeout=settings.operation_timeout)
 
 
@@ -165,10 +169,13 @@ async def test_unacked_delivery_returns_after_connection_loss(
         # La chiusura riaccoda la consegna non confermata; non è un retry applicativo.
     finally:
         await connection.close()
-    message = await real_broker.queue.get(timeout=5)
-    assert message.message_id == message_id
-    assert message.redelivered
-    await message.ack()
+    # basic.get può rispondere subito QueueEmpty mentre il broker sta riaccodando.
+    # Il consumer attende invece la riconsegna, con un limite esplicito.
+    async with real_broker.queue.iterator(timeout=5) as messages:
+        message = await anext(messages)
+        assert message.message_id == message_id
+        assert message.redelivered
+        await message.ack()
 
 
 @pytest.mark.parametrize("propagate", [True, False])

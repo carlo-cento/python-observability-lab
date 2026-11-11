@@ -156,6 +156,8 @@ uv run --locked pytest -m integration
 
 Questi test esercitano il confine HTTP dell'app in processo tramite ASGI e RabbitMQ reale. Usano exchange e code con nomi unici, eliminati alla fine senza modificare la coda del laboratorio. Coprono flusso fino all'ack, pubblicazione con worker fermo, mancato instradamento, body invalido e riconsegna. Due prove usano connessioni e provider separati per API e worker, verificando stessa trace e parent remoto con propagazione attiva, nuova trace nel worker senza inject.
 
+La prova di riconsegna attende il messaggio con un consumer e timeout di cinque secondi: dopo la chiusura della prima connessione, RabbitMQ può non averlo ancora riaccodato. `queue.get(timeout=5)` usa `basic.get` e può rispondere subito `QueueEmpty`; il timeout limita l'operazione, senza attendere che la coda si riempia. La pulizia elimina le sole risorse uniche del test anche se rimangono messaggi o consumer dopo un fallimento.
+
 ### Collaudo dei servizi in container
 
 ```sh
