@@ -62,9 +62,9 @@ Jaeger usa storage in memoria: riavviarlo elimina le trace. Log e trace restano 
 |---|---|
 | [contracts.py](../src/observability_lab/contracts.py) | `CheckRequested` valida input HTTP e body AMQP; `CheckAccepted` espone gli identificativi |
 | [settings.py](../src/observability_lab/settings.py) | `Settings` legge configurazione, applica i default e valida nomi e timeout |
-| [api.py](../src/observability_lab/api.py) | `create_app` costruisce FastAPI; il lifespan gestisce il broker; `request_check` pubblica e traduce gli esiti in risposte HTTP |
+| [api.py](../src/observability_lab/api.py) | `create_app` costruisce FastAPI e configura l'instrumentazione HTTP; il lifespan gestisce broker ed export delle trace; `request_check` pubblica e traduce gli esiti in risposte HTTP |
 | [messaging.py](../src/observability_lab/messaging.py) | `build_message` serializza contratto e metadati; `declare_topology` prepara exchange, coda e binding; `open_broker` gestisce le risorse; `Broker.publish` attende conferma e instradamento |
-| [worker.py](../src/observability_lab/worker.py) | `Worker.start` registra il consumer; `handle_message` valida, chiama `process_check` e invia ack/reject; `stop` drena il lavoro; `run_worker` gestisce risorse e segnali; `main` avvia il processo |
+| [worker.py](../src/observability_lab/worker.py) | `delivery_timing` calcola la latenza di consegna; `Worker.start` registra il consumer; `handle_message` gestisce span e contesto della consegna, delegando validazione, handler e ack/reject a `_process_delivery`; `stop` drena il lavoro; `run_worker` gestisce broker, tracing e segnali; `main` avvia il processo |
 | [logging.py](../src/observability_lab/logging.py) | `configure_logging` configura stdout; `EventFormatter` produce JSON; `log_event` aggiunge esito e campi applicativi |
 | [tracing.py](../src/observability_lab/tracing.py) | `create_provider` prepara identità e campionamento; `export_traces` gestisce batch, exporter e shutdown; `record_failure` registra gli errori intercettati |
 | [verify_step1.py](../scripts/verify_step1.py) | Collauda i servizi in container, inclusi persistenza, riconnessione e shutdown |

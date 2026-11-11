@@ -85,7 +85,9 @@ Le porte sono pubblicate solo su localhost. Nei container `localhost` indica il 
 
 I default consentono l'avvio senza creare file locali. Per personalizzarli, copiare [.env.example](../.env.example) in `.env`, preservando un eventuale file già esistente.
 
-[Settings](../src/observability_lab/settings.py) legge variabili d'ambiente, file `.env` e default, in questo ordine di precedenza. Compose passa esplicitamente ai servizi l'URL AMQP interno; i test locali usano `LAB_AMQP_URL`, che deve puntare al broker dal computer.
+[Settings](../src/observability_lab/settings.py) nei processi Python locali legge variabili d'ambiente, file `.env` e default, in questo ordine di precedenza. I test di integrazione usano questa configurazione; `LAB_AMQP_URL` deve quindi puntare al broker dal computer.
+
+Compose usa `.env` per sostituire i valori in [compose.yaml](../compose.yaml), ma passa ai container soltanto le variabili dichiarate in `environment`. API e worker ricevono l'URL AMQP costruito con `RABBITMQ_USER` e `RABBITMQ_PASSWORD` e l'endpoint OTLP interno fisso. Cambiare `LAB_AMQP_URL` o `LAB_OTLP_TRACES_ENDPOINT` sul computer non modifica questi due indirizzi nei container. Il file `.env` locale non viene copiato nell'immagine.
 
 | Impostazione | Default | Significato |
 |---|---|---|
@@ -104,7 +106,7 @@ I default consentono l'avvio senza creare file locali. Per personalizzarli, copi
 
 Se si cambiano porta AMQP o credenziali, aggiornare anche l'URL dei test locali. Per questo laboratorio usare credenziali semplici, senza caratteri riservati negli URL. Cambiare le credenziali iniziali non modifica gli utenti di un volume RabbitMQ già esistente.
 
-I nomi di exchange, coda e routing key sono definiti in `Settings`; i valori predefiniti e la topologia sono spiegati nella [guida alla messaggistica](../docs/messaggistica.md#topologia-e-contenuto-amqp).
+I nomi di exchange, coda e routing key sono definiti in `Settings`; i valori predefiniti e la topologia sono spiegati nella [guida alla messaggistica](../docs/messaggistica.md#topologia-e-contenuto-amqp). Nei processi locali si possono impostare con `LAB_EXCHANGE_NAME`, `LAB_QUEUE_NAME` e `LAB_ROUTING_KEY`. Compose attualmente non inoltra queste tre variabili: per personalizzare la topologia dei container occorre dichiararle nell'ambiente condiviso di API e worker in `compose.yaml`.
 
 Compose concede 20 secondi ad API e worker per l'arresto, 30 a RabbitMQ. Il tracing configura un timeout HTTP di due secondi, che non impone una durata totale della risposta se continuano ad arrivare dati. Lo shutdown attende per cinque secondi un thread daemon dedicato; alla scadenza registra `tracing_shutdown_timeout` e consente l'uscita del processo, rinunciando alle trace residue. L'executor di asyncio esegue soltanto questa attesa limitata. Se si aumentano i timeout, adeguare anche `stop_grace_period`. I processi Python ricevono direttamente SIGTERM, senza una shell intermedia.
 
@@ -161,6 +163,8 @@ docker compose up --build -d
 uv run --locked python scripts/verify_step1.py
 uv run --locked python -u scripts/verify_step2.py
 ```
+
+Gli script leggono da ambiente e `.env` le porte HTTP e le credenziali della console: entrambi usano API e console RabbitMQ, mentre solo `verify_step2.py` consulta Jaeger. I nomi della topologia attesa sono fissi: usare i valori predefiniti descritti nella [guida alla messaggistica](../docs/messaggistica.md#topologia-e-contenuto-amqp).
 
 Lo script [verify_step1.py](../scripts/verify_step1.py) **interrompe temporaneamente i servizi**. Eseguirlo senza altre richieste in corso, partendo dalla coda vuota e con i timeout predefiniti: la prova a broker spento attende una risposta entro 7 secondi, coerente con il timeout operativo di 5 secondi.
 

@@ -143,3 +143,11 @@ Riallineato l'ambiente con `uv sync --locked`: confermate le 54 dipendenze del l
 Superate anche la validazione della configurazione Compose e la build di wheel e archivio sorgente in `dist/`. La build ha richiesto accesso alla rete per scaricare il backend fissato `uv_build==0.8.23`, assente nella cache disponibile. Allineata al passo 2 la frase introduttiva del glossario e aggiornata la sintesi del README distinguendo le verifiche odierne dagli esiti precedenti.
 
 Non rieseguiti i **7 test di integrazione** né i collaudi dei container: Docker non era avviato e il daemon non era raggiungibile. I relativi esiti restano quelli dell'8 novembre; l'ultimo collaudo completo dei container precede le correzioni della review. Non è stata verificata una nuova esecuzione GitHub Actions.
+
+### 11 novembre 2026 — allineamento della documentazione
+
+Confrontati README, roadmap, istruzioni di sviluppo e guida con sorgenti, test, lockfile, Compose, Dockerfile, configurazione del Collector e workflow CI del commit `0b91d62`. Confermati i passi 0–2 completati e il passo 3 come prossimo incremento. Precisati il diverso uso di `.env` nei processi locali e in Compose, le variabili della topologia non inoltrate ai container e le impostazioni lette dagli script di collaudo. Aggiornate la mappa delle funzioni del worker e la descrizione del ciclo di vita del tracing; chiarito che gli indirizzi degli esperimenti usano i default. Modificati soltanto documenti.
+
+Rieseguiti e superati `uv sync --locked`, **58 test unitari**, Ruff, controllo della formattazione e pydocstyle Google su sorgenti, test e script, con Python `3.13.17` e `uv 0.13.7`. Usata la cache uv nel workspace e disattivata la cache pytest. Superate la validazione Compose e la verifica dei **140 collegamenti locali**, inclusi **52 riferimenti ad ancore**, nei 10 file Markdown versionati.
+
+Il daemon Docker non è raggiungibile: non sono stati rieseguiti test di integrazione o collaudi dei container. Non sono state ripetute build del pacchetto o delle immagini, né verifiche su GitHub Actions. Per ciascuna di queste prove restano validi soltanto gli esiti e i limiti già registrati nelle voci precedenti.

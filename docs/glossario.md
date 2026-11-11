@@ -432,7 +432,7 @@ Una porta identifica un punto di accesso di rete a un processo. `localhost` indi
 
 ### Variabile d'ambiente, .env e default
 
-Le variabili d'ambiente forniscono configurazione al processo; `.env` è un file locale con valori di configurazione. Il default è il valore usato in assenza di un'impostazione esplicita. `Settings` applica la precedenza descritta in [configurazione](../dev/sviluppo.md#configurazione).
+Le variabili d'ambiente forniscono configurazione al processo; `.env` è un file locale con valori di configurazione. Il default è il valore usato in assenza di un'impostazione esplicita. `Settings` legge `.env` nei processi Python locali; Compose lo usa per sostituire i valori del manifest e passa ai container solo le variabili dichiarate. Precedenza e impostazioni effettivamente inoltrate sono descritte in [configurazione](../dev/sviluppo.md#configurazione).
 
 ### Healthcheck e stop_grace_period
 
