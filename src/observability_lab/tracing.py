@@ -28,7 +28,7 @@ def create_provider(service: str) -> TracerProvider:
     """Crea un provider inerte che registra tutte le trace del servizio.
 
     Args:
-        service: Identità del processo mostrata in Jaeger, ``api`` o ``worker``.
+        service: Identità del processo mostrata in Jaeger, anche ``upstream``.
 
     Returns:
         Provider senza exporter o thread; il chiamante ne gestisce la chiusura.

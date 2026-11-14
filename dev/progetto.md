@@ -71,7 +71,7 @@ Ogni passo aggiunge un pezzo al sistema funzionante e si chiude con una prova co
 | **7 — Log correlati** | Log strutturati inviati al Collector, Elasticsearch per log e storage delle trace, Grafana con il collegamento `trace_id` → Jaeger. | Si trova un log di errore in Grafana e da lì si apre la trace della stessa richiesta. |
 | **8 — Riproducibilità** | Consolidamento della CI già attiva e delle istruzioni per gli esperimenti e l'avvio con Compose. | Un checkout pulito avvia il laboratorio e riproduce i casi documentati senza passaggi impliciti. |
 
-I primi traguardi sono raggiunti: il messaggio attraversa il sistema (passo 1) e una trace unisce API e worker (passo 2). Il prossimo incremento è la dipendenza HTTP del passo 3; Redis, Elasticsearch e Grafana arrivano nei rispettivi passi successivi.
+I primi traguardi sono raggiunti: il messaggio attraversa il sistema (passo 1), una trace unisce API e worker (passo 2) e raggiunge una dipendenza HTTP con latenza ed errori controllabili (passo 3). Il prossimo incremento è il batch con più lavori insieme del passo 4; Redis, Elasticsearch e Grafana arrivano nei rispettivi passi successivi.
 
 La [CI essenziale su GitHub](sviluppo.md#ci-su-github), prevista nel passo 8, è stata anticipata prima del passo 2 per verificare automaticamente i test e i controlli già disponibili. Gli altri obiettivi di riproducibilità restano nel passo 8.
 
@@ -90,7 +90,8 @@ L'idempotenza basata su `message_id` è un esercizio facoltativo del passo 6. Il
 Le prove sul sistema attuale sono nella [guida agli esperimenti](../docs/esperimenti.md). Aggiungere istruzioni eseguibili alla guida quando il relativo comportamento viene implementato:
 
 - **Passo 2, disponibile nella guida:** rimuovere e ripristinare la propagazione di `traceparent`; fermare il worker, accumulare attesa e confrontarla con i tempi della trace; osservare il flusso con Collector spento.
-- **Passi 3 e 4:** con latenza HTTP fissata e backlog, variare prefetch e concorrenza; distinguere attesa prima della ricezione e prima dell'elaborazione e confrontare la sovrapposizione degli span. Introdurre temporaneamente una chiamata bloccante per osservarne l'effetto sull'event loop.
+- **Passo 3, disponibile nella guida:** confrontare latenza HTTP, risposta 503 e timeout; osservare reject senza retry e recupero con una nuova richiesta.
+- **Passo 4:** con latenza HTTP fissata e backlog, variare prefetch e concorrenza; distinguere attesa prima della ricezione e prima dell'elaborazione e confrontare la sovrapposizione degli span. Introdurre temporaneamente una chiamata bloccante per osservarne l'effetto sull'event loop.
 - **Passo 5:** ripetere un codice prima e dopo la scadenza del TTL, osservando cache hit, miss e chiamate a upstream.
 - **Passo 6:** forzare timeout, retry e riconsegna, seguendo il messaggio fino alla DLQ.
 - **Passo 7:** trovare un log di errore in Grafana e aprire la trace corrispondente.

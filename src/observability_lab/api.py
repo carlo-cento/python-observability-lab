@@ -1,7 +1,7 @@
 """Espone l'API HTTP per richiedere la consultazione di un codice.
 
-La risposta 202 segue la conferma e l'instradamento AMQP; l'elaborazione
-del worker avviene successivamente.
+La risposta 202 segue la conferma e l'instradamento AMQP e non attende
+l'elaborazione del worker, che può iniziare prima della risposta HTTP.
 """
 
 import logging

@@ -68,15 +68,27 @@ Il worker usa `prefetch_count=1` e `no_ack=False`: per questo consumer c'è al m
 Il callback segue questa sequenza:
 
 1. Registra l'istante di ricezione, estrae il contesto AMQP e apre lo span consumer; emette `message_received`, con identificativi e flag `redelivered`.
-2. Valida il body con `CheckRequested`, registra l'inizio elaborazione e chiama `process_check` dentro uno span interno.
+2. Valida il body con `CheckRequested`, registra l'inizio elaborazione e chiama `process_check` dentro uno span interno; l'handler consulta upstream e valida la risposta.
 3. In caso di successo registra `message_processed`, invia l'ack e registra `message_acked`.
 4. In caso di input invalido o errore dell'handler registra `processing_failed`, invia `reject(requeue=False)` e registra `message_rejected`.
 
-L'handler minimo registra il codice a livello debug, normalmente non visibile con il livello INFO. Gli eventi del callback consentono comunque di osservare il consumo. `message_acked` indica che l'invio dell'ack è riuscito; se ack o reject falliscono durante il trasporto, il worker registra `settlement_uncertain` e non riusa il delivery tag su un nuovo canale.
+`upstream_result` registra il risultato con codice e contesto di tracing; gli eventi del callback riportano anche `request_id` e `message_id`. `message_acked` indica che l'invio dell'ack è riuscito; se ack o reject falliscono durante il trasporto, il worker registra `settlement_uncertain` e non riusa il delivery tag su un nuovo canale.
 
 Lo span consumer rimane aperto fino al settlement. Gli errori di validazione, handler e settlement vengono registrati anche quando il codice li intercetta; la cancellazione chiude gli span di elaborazione e consumo con esito di errore e lascia la consegna senza ack/reject. Il contesto precedente viene ripristinato all'uscita dal callback.
 
 Producer e consumer identificano RabbitMQ con l'attributo standard `messaging.system=rabbitmq`, utilizzabile per filtrare gli span AMQP.
+
+## Consultazione HTTP e risultato
+
+Upstream espone `GET /lookup?code=ABC123`. Il codice segue gli stessi vincoli di `CheckRequested`, inclusi normalizzazione degli spazi e rifiuto dei campi aggiuntivi. Viaggia come parametro query: slash, spazi interni e caratteri speciali non diventano segmenti del percorso.
+
+Una risposta riuscita è `200` con `{"code":"ABC123","result":"ok"}`. `CheckResult` richiede il codice e il risultato letterale `ok`, senza campi aggiuntivi. Il worker controlla lo stato HTTP, valida il JSON e verifica che il codice corrisponda a quello richiesto, prima di consentire l'ack.
+
+Lo scenario è fisso per la vita di upstream: un'attesa asincrona precede la risposta configurata, `200` oppure `503` con `{"detail":"Errore upstream simulato"}`. `/health` risponde subito con `{"status":"ok"}`, anche quando le consultazioni sono lente o falliscono. Configurazione e comandi sono in [sviluppo locale](../dev/sviluppo.md#scenario-http-di-upstream).
+
+Il worker condivide un client con timeout espliciti per connessione, lettura, scrittura e acquisizione dal pool. Non segue redirect e non effettua retry. Errori HTTP, connessione fallita, timeout e risposte invalide producono `processing_failed` e `message_rejected`; il log include il tipo di errore e, quando disponibile, lo stato HTTP. Senza DLQ il messaggio viene scartato. Il `202` dell'API continua a riguardare solo la pubblicazione.
+
+Un timeout di lettura significa che il client ha smesso di attendere. Upstream può completare dopo quel momento e registrare `200`: la sua trace non deve necessariamente mostrare un errore. Gli span client, handler e consumer mostrano invece il fallimento osservato dal worker. Una cancellazione durante lo shutdown resta distinta: lascia il messaggio senza ack/reject, permettendo una futura riconsegna del broker.
 
 ## Leggere i tempi
 

@@ -4,7 +4,7 @@ Il codice è validato sia all'ingresso dell'API sia alla ricezione del
 messaggio; gli identificativi della pubblicazione restano nei metadati AMQP.
 """
 
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, StringConstraints
@@ -41,3 +41,16 @@ class CheckAccepted(BaseModel):
 
     request_id: UUID
     message_id: UUID
+
+
+class CheckResult(CheckRequested):
+    """Rappresenta il risultato dimostrativo restituito dall'upstream.
+
+    Eredita i vincoli del codice e rifiuta campi aggiuntivi. Il risultato
+    fisso permette di studiare tempi ed errori senza logica di dominio.
+
+    Attributes:
+        result: Esito dimostrativo di una consultazione riuscita.
+    """
+
+    result: Literal["ok"]

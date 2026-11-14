@@ -9,8 +9,9 @@ Questo è il riferimento operativo per avanzamento, prossimo incremento e decisi
 | 0 — Base | Python 3.13 con `uv`, pacchetto installabile, lockfile, test, lint e controllo delle docstring |
 | 1 — Messaggio | API, RabbitMQ e worker in Compose; un codice per richiesta; pubblicazione confermata e instradata, ack manuali, persistenza, riconnessione e arresto controllato |
 | 2 — Trace tra processi | SDK OpenTelemetry, Collector e Jaeger in memoria; HTTP instrumentato con FastAPI, span e propagazione AMQP manuali, tempi di consegna e log correlati |
+| 3 — Dipendenza HTTP | Upstream con latenza ed errori configurabili; client HTTP condiviso, timeout, risultato validato e trace a sei span; reject senza retry sui fallimenti |
 
-L'elaborazione applicativa è minima: `process_check` registra il codice a livello debug. Una trace collega HTTP, pubblicazione, consumo e handler; i log JSON su stdout riportano gli ID applicativi e quelli del contesto di tracing valido. Non sono ancora configurati upstream HTTP, Redis, retry applicativi, DLQ, Elasticsearch o Grafana.
+`process_check` consulta upstream e valida il risultato dimostrativo prima dell'ack. Una trace collega API, pubblicazione, consumo, handler e chiamata HTTP; i log JSON su stdout riportano gli ID applicativi e quelli del contesto di tracing valido quando disponibili. Non sono ancora configurati batch, Redis, retry applicativi, DLQ, Elasticsearch o Grafana.
 
 ## CI di base prima del passo 2
 
@@ -30,22 +31,29 @@ Invio, ricezione, inizio e fine elaborazione sono osservabili nelle trace. La st
 
 Conservate le garanzie del passo 1 e il contratto HTTP. L'instrumentazione automatica di `aio-pika` rimane disattivata fino alle verifiche del passo 4; il trasporto centralizzato dei log resta al passo 7.
 
-## Prossimo incremento: passo 3
+## Passo 3 completato
 
-Obiettivo: aggiungere una **dipendenza HTTP osservabile**, mantenendo un solo codice per richiesta.
+Upstream espone `GET /lookup?code=ABC123`, con risultato `{"code":"ABC123","result":"ok"}` oppure errore simulato `503`. Ritardo e stato HTTP sono configurati all'avvio tramite ambiente; `/health` resta immediato, senza simulazioni né span. Default: successo dopo 500 ms e timeout delle fasi HTTP di 2 s.
 
-1. Definire il contratto del servizio `upstream`, con latenza ed errori riproducibili.
-2. Spostare `httpx` fra le dipendenze runtime e condividere un `AsyncClient` nel ciclo di vita del worker, con timeout esplicito.
-3. Collegare gli span HTTP client/server alla trace già esistente.
-4. Verificare successo, errore HTTP e timeout: fino al passo 6, il fallimento produce log, span di errore e `reject(requeue=False)`, senza retry applicativi.
+Il worker condivide un `httpx.AsyncClient` per tutta la sua vita e lo chiude dopo il drenaggio. `httpx 0.28.1` è runtime; l'instrumentazione HTTPX `0.66b1` usa il provider del worker e un trasporto dedicato. I sei span della trace attraversano tre servizi senza modificare il provider globale. Il contratto HTTP/AMQP dell'API resta invariato, con un solo codice per richiesta e prefetch uno.
 
-Batch, limiti di concorrenza aggiuntivi, cache e dashboard restano nei rispettivi passi della [roadmap](progetto.md#piano-di-realizzazione).
+Errori HTTP, di rete, timeout e risultati invalidi producono log e span di errore, poi `reject(requeue=False)`, senza retry. Una cancellazione lascia invece la consegna senza settlement. Upstream può completare con successo dopo il timeout osservato dal worker. Configurazione e prove sono in [sviluppo locale](sviluppo.md#scenario-http-di-upstream) e negli [esperimenti](../docs/esperimenti.md#forzare-errore-http-e-timeout).
+
+## Prossimo incremento: passo 4
+
+Obiettivo: accettare più codici per richiesta e osservare più lavori insieme.
+
+1. Definire il contratto batch e la risposta in caso di pubblicazioni parziali o incerte, chiarendo i duplicati alla ripetizione della richiesta.
+2. Pubblicare un messaggio per codice, con `request_id` condiviso e `message_id` distinto.
+3. Distinguere prefetch e limite delle elaborazioni concorrenti, rendendo leggibile l'attesa prima dell'handler.
+4. Passare all'instrumentazione automatica di `aio-pika`, rimuovendo span e propagazione AMQP manuali dopo il confronto delle trace e senza duplicazioni.
+
+Cache, retry, DLQ e dashboard restano nei rispettivi passi della [roadmap](progetto.md#piano-di-realizzazione).
 
 ## Decisioni da prendere quando serviranno
 
 | Quando | Decisione |
 |---|---|
-| Passo 3 | Contratto upstream, comandi per latenza/errori e timeout del client HTTP |
 | Prima del passo 4 | Risposta in caso di pubblicazione parziale del batch, esiti incerti dopo timeout e duplicati alla ripetizione della richiesta |
 | Passo 5 | Forma delle chiavi e TTL della cache, motivati dall'esercizio |
 | Passo 6 | Errori da riprovare, numero di tentativi e attese; idempotenza su `message_id` come esercizio facoltativo |
@@ -163,3 +171,56 @@ Rieseguiti e superati `uv sync --locked`, **58 test unitari e 7 test di integraz
 Il test di riconsegna corretto è stato inoltre eseguito in **20 processi pytest consecutivi**, tutti con esito positivo, per verificare la stabilità rispetto al timing.
 
 Non sono stati ripetuti build o collaudi completi dei container. La correzione è verificata localmente; una nuova esecuzione GitHub Actions resta da verificare dopo il push.
+
+### 13 novembre 2026 — predisposizione su macOS e collaudo dei container
+
+Creata `.venv` con `uv sync --locked`, includendo il pacchetto editable e gli strumenti di sviluppo. Installate **53 distribuzioni** per questa piattaforma, senza modificare il lockfile; `uv pip check` conferma la compatibilità delle dipendenze. L'interprete locale è Python **3.13.7**, gestito da `uv` nel profilo utente e indipendente da altri progetti.
+
+Ambiente verificato: `uv 0.8.23`, Docker Engine `29.8.2`, Compose `5.5.1`; Python nei container `3.13.16`. Avviato Docker Desktop e ricostruita l'immagine applicativa del passo 2, sostituendo i precedenti container applicativi fermi del passo 1 e conservando il volume RabbitMQ.
+
+Superati:
+
+- **58 test unitari e 7 test di integrazione** con RabbitMQ reale.
+- Ruff, controllo della formattazione e pydocstyle Google su sorgenti, test e script.
+- Build di wheel e archivio sorgente in `dist/`, validazione Compose e build dell'immagine Docker.
+- Tutte le prove di `verify_step1.py`: richiesta fino all'ack, persistenza dopo riavvio e ricreazione del broker, `503` entro il timeout, riconnessione senza riavviare API e worker, arresto con codice `0` e riavvio.
+- Tutte le prove ordinarie di `verify_step2.py`: quattro span nella stessa trace, parent e servizi corretti, log correlati, backlog con worker fermo, funzionamento e arresto regolare con Collector spento, ripristino della trace completa. La latenza invio → ricezione nel backlog era circa **6,3 secondi**.
+
+Alla verifica finale **API, worker, RabbitMQ, Collector e Jaeger erano attivi**, con RabbitMQ healthy. API `/docs`, console RabbitMQ e UI Jaeger rispondevano **HTTP 200**; la coda `lab.checks.worker` aveva zero messaggi pronti, zero senza ack e un consumer. Servizi lasciati avviati, volume conservato e configurazione predefinita, senza creare `.env`.
+
+Usata una cache uv temporanea esterna al repository. I controlli hanno richiesto esecuzione fuori dalla sandbox, che bloccava `uv` su macOS e l'accesso al socket Docker. Non ripetuti il controllo negativo manuale con modifica dell'iniezione né la verifica della CI su GitHub; per queste prove restano gli esiti già registrati.
+
+### 13 novembre 2026 — implementazione e collaudo del passo 3
+
+Aggiunti upstream FastAPI, contratto `CheckResult`, client HTTP condiviso nel worker e instrumentazione HTTPX `0.66b1`. Aggiornato il lockfile con `uv 0.8.23` e installate le dipendenze con `uv sync --locked`, senza aggiornare le versioni già fissate. Preservate le modifiche documentali locali sul precedente collaudo macOS riportato sopra.
+
+Superati:
+
+- **90 test unitari e 9 test di integrazione** con RabbitMQ reale. Le nuove prove coprono configurazione dall'ambiente, contratto upstream, healthcheck, successo, errori HTTP/di rete, timeout, risposta invalida, redirect, cancellazione, riuso e chiusura del client e pulizia su avvio fallito.
+- Trace in memoria a sei span con tre provider e parent HTTP remoto; il trasporto ASGI isola il contesto del server per verificare l'estrazione dagli header. Il controllo negativo automatico verifica la separazione in due span API e quattro span worker/upstream senza propagazione AMQP, anche con risposta upstream 503.
+- Ruff, controllo della formattazione e pydocstyle Google su sorgenti, test e script; build di wheel e archivio sorgente in `dist/`, validazione Compose e build Docker con dipendenze runtime.
+- Tutte le prove di `verify_step1.py`: flusso fino all'ack, persistenza dopo riavvio e ricreazione del broker, errore a broker spento, riconnessione degli stessi processi e shutdown regolare.
+- Tutte le prove ordinarie di `verify_step2.py`, aggiornato a sei span: parent e servizi, log correlati, backlog di circa **6,4 secondi**, funzionamento con Collector spento, uscita con codice zero di API/worker/upstream e recupero della trace completa.
+- `verify_step3.py`: successo dopo 500 ms, risposta 503 dopo 500 ms, `ReadTimeout` con ritardo upstream di 3500 ms e successivo recupero. Verificati una sola chiamata, settlement del messaggio atteso, errore correlato a trace e span, durata della simulazione e ripristino dello scenario iniziale.
+
+Ambiente locale invariato: Python `3.13.7`, `uv 0.8.23`; build Docker con Python `3.13.16`. Alla verifica finale i sei servizi erano avviati, con RabbitMQ e upstream healthy. La coda era vuota dopo i collaudi e aveva un consumer. Conservato il volume RabbitMQ, ripristinati successo e ritardo di 500 ms, senza creare `.env`.
+
+Per installazione, build e collaudi usata una cache uv temporanea esterna al repository; `uv` e Docker hanno richiesto esecuzione fuori sandbox. Non verificata una nuova esecuzione GitHub Actions. Il controllo negativo manuale nei container non è stato ripetuto: la nuova catena negativa è coperta dai test automatici; l'ultimo esito manuale resta quello del passo 2. Il prossimo incremento è il passo 4.
+
+### 14 novembre 2026 — revisione della documentazione del passo 3
+
+Corrette le indicazioni su avvio dei servizi, risultato upstream nei log e nelle trace, codici HTTP, client condiviso e collaudi esclusi dalla CI. Precisate le docstring dell'API e di `verify_step2.py`: il worker può iniziare prima della risposta `202` e il collaudo interrompe anche upstream. Modificati soltanto documenti e docstring.
+
+Superati pydocstyle Google, Ruff e controllo della formattazione sui due file Python modificati, oltre al controllo del diff. Verificati i **155 collegamenti locali**, inclusi **62 riferimenti ad ancore**, nei 10 file Markdown. Il confronto degli alberi sintattici conferma che la logica Python è invariata; il conteggio statico dei test conferma 90 casi predefiniti e 9 di integrazione, senza eseguirli.
+
+`uv sync --locked --offline` si interrompe nella sandbox macOS con un errore interno di `system-configuration`. Eseguiti i controlli con `uv run --locked --no-sync --offline`, usando l'ambiente già installato e le versioni fissate di pydocstyle `6.3.0` e Ruff `0.16.10`. Usata una cache temporanea esterna al repository.
+
+Non rieseguiti test applicativi, build, collaudi dei container o verifiche su GitHub Actions. Per queste prove restano gli esiti e i limiti registrati nelle voci precedenti.
+
+### 14 novembre 2026 — verifiche prima del commit del passo 3
+
+Rieseguiti e superati `uv sync --locked --offline`, **90 test unitari e 9 test di integrazione con RabbitMQ reale**, Ruff, controllo della formattazione e pydocstyle Google su sorgenti, test e script. Superate anche build di wheel e archivio sorgente, validazione Compose e controllo del diff. Ambiente locale: Python `3.13.7`, `uv 0.8.23`.
+
+La sincronizzazione richiede esecuzione fuori sandbox per evitare l'errore interno macOS già documentato. Dopo la sincronizzazione, i controlli usano `uv run --locked --no-sync --offline`; test di integrazione e build sono eseguiti fuori sandbox. Usata una cache uv temporanea esterna al repository e disattivata la cache pytest.
+
+I sei servizi risultavano avviati, con RabbitMQ e upstream healthy. Non ripetuti build Docker, collaudi completi dei container o verifiche su GitHub Actions: per queste prove restano gli esiti e i limiti delle voci precedenti.

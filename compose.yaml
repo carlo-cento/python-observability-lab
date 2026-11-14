@@ -1,9 +1,14 @@
 name: observability-lab
 
-x-application: &application
-  image: observability-lab:step2
+x-runtime: &runtime
+  image: observability-lab:step3
   build: .
-  environment:
+  stop_grace_period: 20s
+  restart: "no"
+
+x-application: &application
+  <<: *runtime
+  environment: &application-environment
     LAB_AMQP_URL: "amqp://${RABBITMQ_USER:-lab}:${RABBITMQ_PASSWORD:-lab}@rabbitmq:5672/"
     LAB_CONNECT_TIMEOUT: ${LAB_CONNECT_TIMEOUT:-10}
     LAB_OPERATION_TIMEOUT: ${LAB_OPERATION_TIMEOUT:-5}
@@ -13,8 +18,6 @@ x-application: &application
   depends_on:
     rabbitmq:
       condition: service_healthy
-  stop_grace_period: 20s
-  restart: "no"
 
 services:
   jaeger:
@@ -63,6 +66,31 @@ services:
   worker:
     <<: *application
     command: ["python", "-m", "observability_lab.worker"]
+    environment:
+      <<: *application-environment
+      LAB_UPSTREAM_BASE_URL: "http://upstream:8000"
+      LAB_UPSTREAM_TIMEOUT: ${LAB_UPSTREAM_TIMEOUT:-2}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      upstream:
+        condition: service_healthy
+
+  upstream:
+    <<: *runtime
+    command: ["python", "-m", "uvicorn", "observability_lab.upstream:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "5"]
+    environment:
+      LAB_UPSTREAM_DELAY_MS: ${LAB_UPSTREAM_DELAY_MS:-500}
+      LAB_UPSTREAM_STATUS_CODE: ${LAB_UPSTREAM_STATUS_CODE:-200}
+      LAB_OTLP_TRACES_ENDPOINT: "http://otel-collector:4318/v1/traces"
+    ports:
+      - "127.0.0.1:${LAB_UPSTREAM_PORT:-8001}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=1).close()"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+      start_period: 5s
 
 volumes:
   rabbitmq-data:

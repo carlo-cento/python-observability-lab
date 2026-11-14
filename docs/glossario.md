@@ -4,7 +4,7 @@
 
 Definizioni dei termini introdotti nella guida e nei documenti di sviluppo, raccolte per argomento. I nomi inglesi e gli identificativi del codice permettono di ritrovare una voce anche con la ricerca nella pagina.
 
-Il sistema attuale comprende i **passi 0, 1 e 2**. Le voci indicate come **previste** spiegano concetti già citati nel [piano](../dev/progetto.md), ancora da implementare. Lo [stato dello sviluppo](../dev/stato.md) resta il riferimento per l'avanzamento.
+Il sistema attuale comprende i **passi 0, 1, 2 e 3**. Le voci indicate come **previste** spiegano concetti già citati nel [piano](../dev/progetto.md), ancora da implementare. Lo [stato dello sviluppo](../dev/stato.md) resta il riferimento per l'avanzamento.
 
 ## Indice per argomento
 
@@ -28,7 +28,7 @@ Interfaccia con cui un programma espone operazioni ad altri programmi. Nel labor
 
 ### HTTP, client e server
 
-HTTP è il protocollo di richiesta e risposta usato per comunicare con l'API. Il client invia la richiesta; il server la riceve e risponde. Il futuro worker sarà anche client HTTP del servizio upstream.
+HTTP è il protocollo di richiesta e risposta usato per comunicare con l'API. Il client invia la richiesta; il server la riceve e risponde. Il worker è anche client HTTP del servizio upstream.
 
 ### Endpoint e metodo HTTP
 
@@ -36,7 +36,7 @@ Un endpoint è un punto di accesso a un'operazione dell'API, identificato da met
 
 ### Codice di stato HTTP
 
-Numero che descrive l'esito della richiesta. Nel laboratorio `202 Accepted` indica pubblicazione confermata e instradata, `422` input non valido e `503 Service Unavailable` pubblicazione fallita o dal successo non accertabile. Il dettaglio è nel [contratto HTTP](messaggistica.md#contratto-http).
+Numero che descrive l'esito della richiesta. Nell'API `202 Accepted` indica pubblicazione confermata e instradata, `422` input non valido e `503 Service Unavailable` pubblicazione fallita o dal successo non accertabile. Upstream restituisce `200` per un risultato valido oppure `503` per l'errore simulato. I dettagli sono nel [contratto dell'API](messaggistica.md#contratto-http) e nel [contratto upstream](messaggistica.md#consultazione-http-e-risultato).
 
 ### Contratto e validazione
 
@@ -66,9 +66,13 @@ FastAPI è il framework con cui è costruita l'API. Uvicorn è il server che la 
 
 Pydantic definisce e valida i modelli dei dati, come `CheckRequested`. `pydantic-settings` costruisce la configurazione da variabili d'ambiente, file `.env` e valori predefiniti.
 
-### Upstream e client HTTP — previsti, passo 3
+### Upstream e client HTTP
 
-L'upstream è il servizio HTTP da cui il worker otterrà il risultato della consultazione. `httpx.AsyncClient` sarà il client asincrono condiviso per chiamarlo con timeout; oggi `httpx` serve ai test ed è una dipendenza di sviluppo.
+L'upstream è il servizio HTTP da cui il worker ottiene il risultato dimostrativo della consultazione. `httpx.AsyncClient` è condiviso nel ciclo di vita del worker, con timeout per ciascuna fase HTTP. Latenza fissa e risposta `200` o `503` sono configurabili all'avvio; `/health` resta indipendente da questi guasti. Il [contratto HTTP](messaggistica.md#consultazione-http-e-risultato) descrive risposte e gestione degli errori.
+
+### Timeout HTTP e ReadTimeout
+
+Il timeout HTTP limita separatamente connessione, lettura, scrittura e acquisizione di una connessione dal pool; non impone una scadenza totale. `ReadTimeout` indica che il client ha atteso troppo per ricevere dati. Il server può completare dopo il timeout: gli esiti dei due processi possono quindi differire.
 
 ## Messaggistica e RabbitMQ
 
@@ -228,11 +232,11 @@ Un task è un'attività asincrona gestita dall'event loop. La cancellazione ne r
 
 ### Callback e handler
 
-Il callback viene invocato alla consegna AMQP e coordina log, validazione e ack o reject. L'handler esegue il lavoro applicativo: oggi `process_check` registra soltanto il codice a livello debug.
+Il callback viene invocato alla consegna AMQP e coordina log, validazione e ack o reject. L'handler esegue il lavoro applicativo: `process_check` consulta upstream, valida la risposta e registra il risultato.
 
 ### Lifespan e risorsa condivisa
 
-Il lifespan è il ciclo di avvio, utilizzo e chiusura dell'applicazione FastAPI. Connessione e canale del broker vengono aperti una volta per processo e riusati. Anche i futuri client HTTP e Redis seguiranno questo ciclo di vita.
+Il lifespan è il ciclo di avvio, utilizzo e chiusura dell'applicazione FastAPI. L'API apre connessione e canale del broker nel lifespan e li riusa. Nel worker `run_worker` gestisce broker e client HTTP condivisi, chiudendoli dopo il drenaggio. Il client Redis è previsto al passo 5.
 
 ### Shutdown controllato, drain e SIGTERM
 
@@ -252,7 +256,7 @@ Il modulo Python `logging` emette i record; un formatter decide come rappresenta
 
 ### Livello di log
 
-Classificazione della rilevanza del record, usata anche per filtrarlo. Con il livello INFO i messaggi DEBUG non vengono mostrati: per questo il log interno dell'handler minimo può essere assente mentre gli eventi del callback restano visibili.
+Classificazione della rilevanza del record, usata anche per filtrarlo. Con il livello INFO i messaggi DEBUG non vengono mostrati. Il risultato upstream e gli eventi del callback sono INFO; i fallimenti applicativi sono WARNING.
 
 ### Correlazione e UUID
 
@@ -292,7 +296,7 @@ L'osservabilità è la capacità di comprendere il comportamento interno di un s
 
 ### Tracing distribuito e trace
 
-Il tracing distribuito collega le operazioni di una richiesta attraverso processi e servizi diversi. Una trace rappresenta il percorso complessivo tramite span collegati: qui unisce richiesta HTTP, pubblicazione, consumo AMQP e handler.
+Il tracing distribuito collega le operazioni di una richiesta attraverso processi e servizi diversi. Una trace rappresenta il percorso complessivo tramite span collegati: qui unisce richiesta HTTP, pubblicazione, consumo AMQP, handler e consultazione HTTP di upstream.
 
 ### Span, parent e attributi
 
@@ -316,7 +320,7 @@ Header standard del W3C Trace Context che trasporta informazioni come `trace_id`
 
 ### Instrumentazione manuale e automatica
 
-L'instrumentazione aggiunge la produzione di telemetria al codice. Quella manuale crea esplicitamente span e propagazione; quella automatica li aggiunge tramite integrazioni delle librerie. HTTP usa l'integrazione ufficiale FastAPI; AMQP resta manuale fino alle verifiche del passo 4, poi il piano prevede la sostituzione evitando span duplicati.
+L'instrumentazione aggiunge la produzione di telemetria al codice. Quella manuale crea esplicitamente span e propagazione; quella automatica li aggiunge tramite integrazioni delle librerie. HTTP usa le integrazioni ufficiali FastAPI e HTTPX; AMQP resta manuale fino alle verifiche del passo 4, poi il piano prevede la sostituzione evitando span duplicati.
 
 ### OpenTelemetry API e SDK
 
@@ -332,7 +336,7 @@ Il batch processor raccoglie span terminati in una coda limitata e li esporta da
 
 ### OpenTelemetry Collector
 
-Processo che riceve, elabora e inoltra telemetria. Oggi riceve le trace OTLP HTTP di API e worker, le raggruppa in batch e le invia a Jaeger. Il trasporto centralizzato dei log arriverà al passo 7.
+Processo che riceve, elabora e inoltra telemetria. Oggi riceve le trace OTLP HTTP di API, worker e upstream, le raggruppa in batch e le invia a Jaeger. Il trasporto centralizzato dei log arriverà al passo 7.
 
 ### Jaeger e storage in memoria
 
@@ -352,7 +356,7 @@ Le metriche sono misure numeriche osservate nel tempo, come conteggi e durate ag
 
 ## Cache prevista
 
-Questi concetti entreranno nel sistema al **passo 5**. Il worker attuale non consulta Redis né un upstream.
+Questi concetti entreranno nel sistema al **passo 5**. Il worker attuale consulta upstream a ogni messaggio e non usa Redis.
 
 ### Cache e caching
 
@@ -396,7 +400,7 @@ Il manifest `pyproject.toml` dichiara metadati, dipendenze e configurazione degl
 
 ### Dipendenza diretta, transitiva e di sviluppo
 
-Una dipendenza diretta è dichiarata dal progetto; una transitiva è richiesta da un'altra dipendenza. Le dipendenze di sviluppo servono a test e strumenti locali: oggi `httpx`, per esempio, appartiene a questo gruppo e non al runtime applicativo.
+Una dipendenza diretta è dichiarata dal progetto; una transitiva è richiesta da un'altra dipendenza. Le dipendenze di sviluppo servono a test e strumenti locali, come pytest e Ruff. `httpx` appartiene al runtime dal passo 3 perché il worker lo usa per chiamare upstream.
 
 ### Pacchetto, build, wheel e archivio sorgente
 
@@ -412,7 +416,7 @@ Docker esegue applicazioni in container. L'Engine comprende il daemon che gestis
 
 ### Immagine, container e Dockerfile
 
-L'immagine è il modello con filesystem e configurazione necessari a eseguire il programma; il container è un'istanza creata da quell'immagine. Il `Dockerfile` descrive come costruirla. API e worker condividono l'immagine ma usano comandi di avvio diversi.
+L'immagine è il modello con filesystem e configurazione necessari a eseguire il programma; il container è un'istanza creata da quell'immagine. Il `Dockerfile` descrive come costruirla. API, worker e upstream condividono l'immagine ma usano comandi di avvio diversi.
 
 ### Docker Compose e servizio
 
@@ -436,7 +440,7 @@ Le variabili d'ambiente forniscono configurazione al processo; `.env` è un file
 
 ### Healthcheck e stop_grace_period
 
-Il healthcheck è una verifica periodica dello stato di un servizio: Compose attende quello di RabbitMQ prima di avviare API e worker. `stop_grace_period` è il tempo concesso al container per terminare dopo il segnale di arresto, prima della terminazione forzata.
+Il healthcheck è una verifica periodica dello stato di un servizio: Compose attende quello di RabbitMQ prima di avviare API e worker; il worker attende anche upstream. `/health` segnala che il server risponde, senza garantire il successo delle consultazioni simulate. `stop_grace_period` è il tempo concesso al container per terminare dopo il segnale di arresto, prima della terminazione forzata.
 
 ### Test unitario, test di integrazione e collaudo dei container
 

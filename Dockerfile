@@ -12,5 +12,5 @@ COPY pyproject.toml uv.lock README.md .python-version ./
 COPY src ./src
 RUN uv sync --locked --no-dev --no-editable
 
-# API e worker usano questa stessa immagine, con comandi distinti in Compose.
+# API, worker e upstream usano la stessa immagine, con comandi distinti.
 CMD ["python", "-m", "uvicorn", "observability_lab.api:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "5"]

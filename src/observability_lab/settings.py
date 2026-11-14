@@ -1,15 +1,17 @@
-"""Definisce la configurazione comune di API e worker.
+"""Definisce la configurazione dei servizi del laboratorio.
 
 I valori possono arrivare dall'ambiente, dal file ``.env`` o dai default
 del modello; gli override seguono la precedenza di Pydantic Settings.
 """
 
-from pydantic import Field, HttpUrl, SecretStr
+from typing import Literal
+
+from pydantic import Field, HttpUrl, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    """Raccoglie i parametri per RabbitMQ e l'esportazione delle trace.
+    """Raccoglie parametri AMQP, HTTP ed esportazione delle trace.
 
     Le variabili ``LAB_`` sovrascrivono il file ``.env`` e i default.
     I nomi della topologia non possono essere vuoti e i tempi devono
@@ -25,6 +27,10 @@ class Settings(BaseSettings):
         reconnect_interval: Intervallo tra i tentativi di recupero, in secondi.
         shutdown_timeout: Tempo concesso al worker per drenare, in secondi.
         otlp_traces_endpoint: URL HTTP completo del ricevitore OTLP delle trace.
+        upstream_base_url: Indirizzo HTTP del servizio di consultazione.
+        upstream_timeout: Timeout delle singole fasi HTTP, in secondi.
+        upstream_delay_ms: Attesa simulata prima della risposta, in millisecondi.
+        upstream_status_code: Stato simulato, successo 200 oppure errore 503.
     """
 
     model_config = SettingsConfigDict(
@@ -40,3 +46,13 @@ class Settings(BaseSettings):
     reconnect_interval: float = Field(default=2, gt=0)
     shutdown_timeout: float = Field(default=5, gt=0)
     otlp_traces_endpoint: HttpUrl = HttpUrl("http://127.0.0.1:4318/v1/traces")
+    upstream_base_url: HttpUrl = HttpUrl("http://127.0.0.1:8001")
+    upstream_timeout: float = Field(default=2, gt=0, allow_inf_nan=False)
+    upstream_delay_ms: int = Field(default=500, ge=0)
+    upstream_status_code: Literal[200, 503] = 200
+
+    @field_validator("upstream_status_code", mode="before")
+    @classmethod
+    def parse_upstream_status(cls, value: object) -> object:
+        """Converte lo stato testuale dell'ambiente prima di validare i due valori."""
+        return int(value) if isinstance(value, str) else value

@@ -10,14 +10,18 @@ import signal
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime
+from functools import partial
 from time import time_ns
 
+import httpx
 from aio_pika.abc import AbstractIncomingMessage
+from opentelemetry import trace
 from opentelemetry.context import Context
 from opentelemetry.trace import Span, SpanKind, TracerProvider
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
-from observability_lab.contracts import CheckRequested
+from observability_lab.contracts import CheckRequested, CheckResult
+from observability_lab.http_client import open_http_client
 from observability_lab.logging import configure_logging, log_event
 from observability_lab.messaging import TRANSPORT_ERRORS, Broker, open_broker
 from observability_lab.settings import Settings
@@ -57,16 +61,33 @@ def delivery_timing(sent_at: object, received_at: int) -> dict[str, str | float]
     return timing
 
 
-async def process_check(check: CheckRequested) -> None:
-    """Esegue l'elaborazione minima prevista dal primo passo.
+async def process_check(check: CheckRequested, *, client: httpx.AsyncClient) -> None:
+    """Consulta upstream una sola volta e valida il risultato prima dell'ack.
 
-    Per ora il codice è già validato e viene solo registrato a livello debug;
-    l'handler sarà esteso quando entreranno le dipendenze esterne.
+    Log e span corrente mostrano il risultato dimostrativo. Gli errori
+    raggiungono il callback, che rifiuta la consegna senza riconsegna.
 
     Args:
         check: Codice validato ricevuto dal messaggio AMQP.
+        client: Client condiviso, con timeout e tracing già configurati.
+
+    Raises:
+        httpx.HTTPError: Errore HTTP, di rete o timeout della dipendenza.
+        ValueError: JSON o risultato invalido, incluso un codice discordante.
     """
-    logger.debug("Codice validato: %s", check.code)
+    response = await client.get("/lookup", params={"code": check.code})
+    response.raise_for_status()
+    result = CheckResult.model_validate(response.json())
+    if result.code != check.code:
+        raise ValueError(
+            "Il codice restituito da upstream non corrisponde alla richiesta"
+        )
+    trace.get_current_span().set_attributes(
+        {"lab.code": result.code, "lab.upstream.result": result.result}
+    )
+    log_event(
+        logger, "upstream_result", "success", code=result.code, result=result.result
+    )
 
 
 class Worker:
@@ -83,12 +104,12 @@ class Worker:
         tasks: Callback in corso da attendere prima di chiudere la connessione.
     """
 
-    def __init__(self, broker: Broker, handler: Handler = process_check) -> None:
+    def __init__(self, broker: Broker, handler: Handler) -> None:
         """Prepara il consumer senza iniziare ancora a ricevere messaggi.
 
         Args:
             broker: Connessione, canale e coda già aperti da ``open_broker``.
-            handler: Elaborazione asincrona; usa ``process_check`` se omessa.
+            handler: Elaborazione asincrona da completare prima dell'ack.
         """
         self.broker = broker
         self.handler = handler
@@ -210,11 +231,14 @@ class Worker:
                     span.add_event("processing_finished")
             except Exception as exc:
                 record_failure(span, exc)
+                error_fields = {"error_type": type(exc).__name__}
+                if isinstance(exc, httpx.HTTPStatusError):
+                    error_fields["http_status_code"] = exc.response.status_code
                 log_event(
                     logger,
                     "processing_failed",
                     "failure",
-                    error_type=type(exc).__name__,
+                    **error_fields,
                     **fields,
                 )
                 async with asyncio.timeout(self.broker.settings.operation_timeout):
@@ -282,8 +306,8 @@ async def run_worker(
     """Esegue il worker fino a una richiesta di arresto.
 
     Senza un evento fornito registra SIGINT e SIGTERM; nei test attende
-    l'evento passato. Apre il broker una sola volta e chiude consumer e
-    connessione anche se il ciclo di esecuzione fallisce.
+    l'evento passato. Condivide broker e client HTTP, poi chiude consumer,
+    connessione e client anche se il ciclo di esecuzione fallisce.
 
     Args:
         settings: Configurazione esplicita, oppure valori letti dall'ambiente.
@@ -303,10 +327,13 @@ async def run_worker(
         async with AsyncExitStack() as stack:
             if tracer_provider is None:
                 await stack.enter_async_context(export_traces(provider, settings))
+            client = await stack.enter_async_context(
+                open_http_client(settings, tracer_provider=provider)
+            )
             broker = await stack.enter_async_context(
                 open_broker(settings, "worker", tracer=provider.get_tracer(__name__))
             )
-            worker = Worker(broker)
+            worker = Worker(broker, partial(process_check, client=client))
             try:
                 await worker.start()
                 await stop_event.wait()

@@ -23,13 +23,14 @@ CREDENTIALS = (
 AUTH = base64.b64encode(CREDENTIALS.encode()).decode()
 
 
-def compose(*arguments: str) -> str:
-    """Esegue Compose con limite di 45s e restituisce stdout."""
+def compose(*arguments: str, environment: dict[str, str] | None = None) -> str:
+    """Esegue Compose con limite di 45s ed eventuali override d'ambiente."""
     result = subprocess.run(
         ["docker", "compose", "--project-directory", str(ROOT), *arguments],
         capture_output=True,
         text=True,
         timeout=45,
+        env=None if environment is None else {**os.environ, **environment},
     )
     if result.returncode:
         raise RuntimeError(result.stderr or result.stdout)

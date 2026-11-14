@@ -1,7 +1,7 @@
 """Collauda trace, backlog e guasto del Collector conservando il volume AMQP.
 
-Interrompe temporaneamente worker, Collector e API. Richiede coda vuota,
-topologia e timeout predefiniti, senza altre richieste durante le prove.
+Interrompe temporaneamente worker, Collector, API e upstream. Richiede coda
+vuota, topologia e timeout predefiniti, senza altre richieste durante le prove.
 """
 
 import argparse
@@ -28,6 +28,7 @@ SERVER = "POST /checks"
 PRODUCER = "publish lab.checks"
 CONSUMER = "consume lab.checks.worker"
 PROCESSING = "process_check"
+HTTP_SERVER = "GET /lookup"
 
 
 def attributes(span: dict) -> dict:
@@ -99,6 +100,25 @@ def assert_parent(child: dict, parent: dict) -> None:
     assert child["traceId"] == parent["traceId"]
 
 
+def assert_http_chain(trace: dict, processing: dict) -> tuple[dict, dict]:
+    """Verifica un solo span client worker e il relativo server upstream."""
+    clients = [
+        span
+        for span in trace["spans"]
+        if span["service"] == "worker" and span["kind"] == Span.SPAN_KIND_CLIENT
+    ]
+    servers = [
+        span
+        for span in trace["spans"]
+        if span["service"] == "upstream" and span["kind"] == Span.SPAN_KIND_SERVER
+    ]
+    assert len(clients) == len(servers) == 1, trace
+    client, server = clients[0], servers[0]
+    assert_parent(client, processing)
+    assert_parent(server, client)
+    return client, server
+
+
 def assert_log_context(message_id: str, trace: dict, consumer: dict) -> None:
     """Collega l'ack dello stesso messaggio alla trace e allo span di consumo."""
     for line in compose("logs", "--no-color", "--no-log-prefix", "worker").splitlines():
@@ -126,11 +146,13 @@ def connected_trace(message_id: str, *, minimum_delay_ms: float = 0) -> dict:
         Trace verificata, utile per aprirla nella UI.
     """
     wait_consumed(message_id)
-    trace = find_trace(message_id, "api", {SERVER, PRODUCER, CONSUMER, PROCESSING})
+    trace = find_trace(
+        message_id, "api", {SERVER, PRODUCER, CONSUMER, PROCESSING, HTTP_SERVER}
+    )
     server, producer, consumer, processing = (
         span_named(trace, name) for name in (SERVER, PRODUCER, CONSUMER, PROCESSING)
     )
-    assert len(trace["spans"]) == 4, trace["spans"]
+    assert len(trace["spans"]) == 6, trace["spans"]
     assert_parent(producer, server)
     assert_parent(consumer, producer)
     assert_parent(processing, consumer)
@@ -142,6 +164,7 @@ def connected_trace(message_id: str, *, minimum_delay_ms: float = 0) -> dict:
         assert span["service"] == service
         assert span["kind"] == kind
     assert processing["service"] == "worker"
+    assert_http_chain(trace, processing)
     metadata = attributes(consumer)
     assert metadata["messaging.message.id"] == message_id
     assert metadata["lab.delivery_latency_ms"] >= minimum_delay_ms
@@ -159,13 +182,15 @@ def disconnected_trace() -> None:
     message_id = publish("STEP2-NO-CONTEXT")
     wait_consumed(message_id)
     api_trace = find_trace(message_id, "api", {SERVER, PRODUCER})
-    worker_trace = find_trace(message_id, "worker", {CONSUMER, PROCESSING})
+    worker_trace = find_trace(message_id, "worker", {CONSUMER, PROCESSING, HTTP_SERVER})
     assert api_trace["traceId"] != worker_trace["traceId"]
-    assert len(api_trace["spans"]) == len(worker_trace["spans"]) == 2
+    assert len(api_trace["spans"]) == 2
+    assert len(worker_trace["spans"]) == 4
     assert_parent(span_named(api_trace, PRODUCER), span_named(api_trace, SERVER))
     consumer = span_named(worker_trace, CONSUMER)
     assert not consumer.get("parentSpanId"), consumer
     assert_parent(span_named(worker_trace, PROCESSING), consumer)
+    assert_http_chain(worker_trace, span_named(worker_trace, PROCESSING))
     assert_log_context(message_id, worker_trace, consumer)
     print(f"OK trace API separata: {JAEGER}/trace/{api_trace['traceId']}")
     print(f"OK nuova trace worker: {JAEGER}/trace/{worker_trace['traceId']}")
@@ -176,13 +201,13 @@ def collector_outage() -> None:
     compose("stop", "otel-collector")
     try:
         wait_consumed(publish("STEP2-COLLECTOR-DOWN"))
-        compose("stop", "api", "worker")
-        for service in ("api", "worker"):
+        compose("stop", "api", "worker", "upstream")
+        for service in ("api", "worker", "upstream"):
             state = container_state(service)
             assert state["ExitCode"] == 0, (service, state)
         print("OK Collector spento: pubblicazione, ack e arresto con codice 0")
     finally:
-        compose("start", "otel-collector", "api", "worker")
+        compose("start", "otel-collector", "upstream", "api", "worker")
         wait_until(lambda: request_json(API + "/openapi.json")[0] == 200, "API pronta")
         wait_worker()
 
@@ -215,7 +240,7 @@ def main() -> None:
         collector_outage()
         connected_trace(publish("STEP2-RESTORED"))
     finally:
-        compose("start", "otel-collector", "api", "worker")
+        compose("start", "otel-collector", "upstream", "api", "worker")
 
 
 if __name__ == "__main__":

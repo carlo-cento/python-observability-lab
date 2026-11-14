@@ -4,26 +4,27 @@ Progetto didattico in Python per seguire una richiesta tra servizi e comprendern
 
 ## Stato attuale
 
-Sono completati i **passi 0, 1 e 2**: ambiente riproducibile, flusso HTTP → RabbitMQ → worker e trace distribuita, eseguiti con Docker Compose.
+Sono completati i **passi da 0 a 3**: ambiente riproducibile, flusso HTTP → RabbitMQ → worker → upstream e trace distribuita, eseguiti con Docker Compose.
 
 ```mermaid
 flowchart LR
     request["POST /checks<br/>code: ABC123"] --> api["API"]
     api --> rabbitmq["RabbitMQ"] --> worker["worker"]
+    worker --> upstream["upstream HTTP<br/>latenza ed errori controllabili"]
     api --> response["202 con request_id e message_id"]
     worker --> result["log e ack"]
 ```
 
 - L'API accetta un codice per richiesta e risponde `202` dopo conferma e instradamento della pubblicazione.
-- Il worker valida il messaggio, esegue un handler minimo e invia l'ack.
+- Il worker consulta upstream con un client HTTP condiviso e timeout espliciti; valida il risultato prima dell'ack e scarta gli errori senza retry.
 - Sono implementati log JSON, persistenza dei messaggi in attesa, riconnessione e arresto controllato.
-- Una trace collega HTTP, pubblicazione, consumo e handler; OpenTelemetry Collector la invia a Jaeger con storage in memoria. I log includono `trace_id` e `span_id` quando disponibili.
+- Sei span collegano HTTP, pubblicazione, consumo, handler e chiamata a upstream; OpenTelemetry Collector li invia a Jaeger con storage in memoria. I log includono `trace_id` e `span_id` quando disponibili.
 - Sono disponibili test unitari, test di integrazione, lint e un collaudo dei container.
 - È attiva una [CI GitHub Actions](dev/sviluppo.md#ci-su-github) per test, controlli di qualità e build.
 
-L'handler oggi registra soltanto il codice. Il **prossimo incremento è il passo 3**, con una dipendenza HTTP a latenza ed errori controllabili. La propagazione AMQP resta manuale fino alle verifiche del passo 4.
+Il risultato dimostrativo è visibile nei log e nelle trace. Il **prossimo incremento è il passo 4**, con batch e più lavori insieme. La propagazione AMQP resta manuale fino alle verifiche di quel passo.
 
-L'**11 novembre 2026** sono stati superati **58 test unitari**, **7 test di integrazione con RabbitMQ reale** e i controlli di qualità. Date, risultati della build, limiti dei collaudi dei container e stato della CI sono in [dev/stato.md](dev/stato.md).
+Il **13 novembre 2026** sono stati superati **90 test unitari**, **9 test di integrazione con RabbitMQ reale**, controlli di qualità, build e collaudi dei container dei passi 1–3. Dettagli e limiti delle verifiche, insieme allo stato della CI, sono in [dev/stato.md](dev/stato.md).
 
 ## Avvio rapido
 

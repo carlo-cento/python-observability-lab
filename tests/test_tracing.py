@@ -9,6 +9,7 @@ import threading
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from textwrap import dedent
 from unittest.mock import AsyncMock, Mock
 
@@ -21,12 +22,73 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import SpanKind, StatusCode
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
-from observability_lab import api, messaging
+from observability_lab import api, messaging, upstream
 from observability_lab import tracing as tracing_module
 from observability_lab.contracts import CheckRequested
+from observability_lab.http_client import open_http_client
 from observability_lab.logging import EventFormatter
+from observability_lab.settings import Settings
 from observability_lab.tracing import create_provider, export_traces
-from observability_lab.worker import Worker
+from observability_lab.worker import Worker, process_check
+
+
+@pytest.mark.parametrize("status", [200, 503])
+@pytest.mark.parametrize("propagate", [True, False])
+@pytest.mark.asyncio
+async def test_trace_reaches_upstream_with_remote_http_parent(
+    traced_client, broker, message, tracing, remote_asgi, status, propagate
+):
+    """HTTP resta collegato al worker anche quando manca la propagazione AMQP."""
+    response = await traced_client.post("/checks", json={"code": "ABC123"})
+    outgoing = broker.exchange.publish.await_args.args[0]
+    message.body, message.headers = outgoing.body, outgoing.headers.copy()
+    if not propagate:
+        message.headers.pop("traceparent")
+    app = upstream.create_app(
+        Settings(_env_file=None, upstream_delay_ms=0, upstream_status_code=status),
+        tracer_provider=tracing[0]["upstream"],
+    )
+    worker_broker = replace(broker, tracer=tracing[0]["worker"].get_tracer("test"))
+    async with app.router.lifespan_context(app):
+        async with open_http_client(
+            broker.settings,
+            tracer_provider=tracing[0]["worker"],
+            transport=remote_asgi(app),
+        ) as client:
+            await Worker(
+                worker_broker, partial(process_check, client=client)
+            ).handle_message(message)
+    assert response.status_code == 202
+    spans = tracing[1].get_finished_spans()
+    assert len(spans) == 6
+    server = next(s for s in spans if s.name == "POST /checks")
+    producer = next(s for s in spans if s.kind == SpanKind.PRODUCER)
+    consumer = next(s for s in spans if s.kind == SpanKind.CONSUMER)
+    processing = next(s for s in spans if s.name == "process_check")
+    http = next(s for s in spans if s.kind == SpanKind.CLIENT)
+    remote = next(s for s in spans if s.name == "GET /lookup")
+    chain = (server, producer, consumer, processing, http, remote)
+    if propagate:
+        assert len({s.context.trace_id for s in spans}) == 1
+        assert consumer.parent.span_id == producer.context.span_id
+    else:
+        assert consumer.parent is None
+        assert server.context.trace_id != consumer.context.trace_id
+        assert sum(s.context.trace_id == server.context.trace_id for s in spans) == 2
+        assert sum(s.context.trace_id == consumer.context.trace_id for s in spans) == 4
+    assert producer.parent.span_id == server.context.span_id
+    for parent, child in zip(chain[2:], chain[3:], strict=False):
+        assert child.parent.span_id == parent.context.span_id
+    assert remote.parent.is_remote
+    assert remote.resource.attributes["service.name"] == "upstream"
+    assert http.resource.attributes["service.name"] == "worker"
+    if status == 200:
+        message.ack.assert_awaited_once()
+        message.reject.assert_not_awaited()
+    else:
+        message.reject.assert_awaited_once_with(requeue=False)
+        assert all(s.status.status_code == StatusCode.ERROR for s in chain[2:])
+    assert not trace.get_current_span().get_span_context().is_valid
 
 
 @pytest_asyncio.fixture

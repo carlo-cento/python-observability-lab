@@ -2,7 +2,7 @@
 
 [Indice della guida](README.md) · [Architettura](architettura.md) · [Messaggistica](messaggistica.md) · [Glossario](glossario.md)
 
-Queste prove aiutano a osservare il comportamento dei passi 1 e 2. Eseguire i comandi dalla radice del repository, dopo l'[avvio dei servizi](../dev/sviluppo.md#avvio-dei-servizi). Usare un laboratorio senza altre richieste in corso; per le prove di persistenza partire dalla coda vuota.
+Queste prove aiutano a osservare il comportamento dei passi 1, 2 e 3. Eseguire i comandi dalla radice del repository, dopo l'[avvio dei servizi](../dev/sviluppo.md#avvio-dei-servizi). Usare un laboratorio senza altre richieste in corso; per le prove di persistenza partire dalla coda vuota. Salvo gli esperimenti HTTP dedicati, mantenere upstream nello scenario di successo predefinito.
 
 La console RabbitMQ è disponibile con i valori predefiniti su [localhost:15672](http://localhost:15672), con credenziali locali `lab` / `lab`. Gli indirizzi e le credenziali negli esempi di questa pagina usano i default: se sono stati modificati, adeguarli secondo la [configurazione](../dev/sviluppo.md#configurazione). Osservare la coda `lab.checks.worker` senza usare la funzione di consumo della console.
 
@@ -93,13 +93,14 @@ Inviare una richiesta come nel primo esperimento. Nei log dello stesso `message_
 
 Aprire [Jaeger](http://localhost:16686), selezionare il servizio `api` e cercare le trace recenti; in alternativa aprire `http://localhost:16686/trace/<trace_id>`, sostituendo l'ID. L'esportazione usa batch: attendere qualche secondo prima di concludere che manchi una trace.
 
-La trace contiene quattro operazioni:
+La trace contiene sei operazioni:
 
 ```text
 POST /checks → publish lab.checks → consume lab.checks.worker → process_check
+                                                              └─ GET → GET /lookup
 ```
 
-Controllare che il producer sia figlio dello span HTTP, il consumer figlio remoto del producer e `process_check` figlio del consumer. I primi due appartengono ad `api`, gli ultimi due a `worker`. L'assenza di errori e il `202` riguardano la pubblicazione; il log `message_acked` documenta separatamente la conferma del consumo.
+Controllare che il producer sia figlio dello span HTTP, il consumer figlio remoto del producer e `process_check` figlio del consumer. Lo span client `GET` è figlio dell'handler; `GET /lookup` ne eredita il contesto remoto. I servizi sono `api` per i primi due span, `worker` per i tre successivi e `upstream` per l'ultimo. L'assenza di errori e il `202` riguardano la pubblicazione; il log `message_acked` documenta separatamente la conferma del consumo.
 
 ## Interrompere e ripristinare la propagazione
 
@@ -113,7 +114,7 @@ Questo esercizio modifica temporaneamente **una sola riga** del codice; preserva
    uv run --locked python -u scripts/verify_step2.py --expect-disconnected
    ```
 
-   Lo script attende l'API pronta, pubblica un nuovo messaggio e mostra due link: una trace contiene HTTP e producer, l'altra consumer e handler. `request_id` e `message_id` restano correlabili; i `trace_id` sono diversi.
+   Lo script attende l'API pronta, pubblica un nuovo messaggio e mostra due link: una trace contiene HTTP e producer, l'altra consumer, handler e i due span HTTP verso upstream. `request_id` e `message_id` restano correlabili; i `trace_id` sono diversi.
 3. Ripristinare la riga di inject e ricostruire nuovamente l'API:
 
    ```sh
@@ -157,8 +158,22 @@ docker compose start otel-collector
 
 La nuova trace deve comparire in Jaeger. La sua persistenza rimane in memoria: riavviare Jaeger elimina le trace precedenti.
 
+## Distinguere lavoro e attesa HTTP
+
+Con upstream nello scenario predefinito, inviare una richiesta e seguire il suo `message_id` fino all'ack. Nella trace confrontare lo span `process_check` con gli span `GET` e `GET /lookup`: il server attende circa 500 ms tramite `asyncio.sleep`, senza bloccare l'event loop. Quella durata fa parte dell'elaborazione del worker e rappresenta attesa di rete per il chiamante. Non va sommata alla durata dell'handler, che già la comprende.
+
+Il log `upstream_result` e l'attributo `lab.upstream.result=ok` mostrano il risultato dimostrativo. I tempi di consegna AMQP restano distinti da questa attesa, come spiegato nella [lettura dei tempi](messaggistica.md#leggere-i-tempi). Prefetch rimane uno; le prove con più lavori concorrenti arriveranno al passo 4.
+
+## Forzare errore HTTP e timeout
+
+Usare la procedura di [configurazione dello scenario](../dev/sviluppo.md#scenario-http-di-upstream): prima `503` con ritardo 500 ms, poi `200` con ritardo 3500 ms. Ricreare solo upstream dopo ogni modifica e attendere il suo healthcheck. Inviare una nuova richiesta all'API per ciascun caso e conservare gli identificativi.
+
+In entrambi i casi l'API risponde `202`, perché la pubblicazione riesce. Nel worker cercare `processing_failed` e `message_rejected` dello stesso messaggio, senza `message_acked` o ulteriori tentativi. Con `503`, il log riporta `HTTPStatusError` e lo stato HTTP; gli span client, server, handler e consumer mostrano errore. Con il ritardo superiore al timeout, compare `ReadTimeout` e falliscono gli span client, handler e consumer. Upstream può completare in seguito con `200`: attendere l'export del suo span prima di confrontare le durate.
+
+Il reject usa `requeue=False`: in assenza di DLQ quel messaggio è scartato. Ripristinare lo scenario iniziale, ricreare upstream e inviare un nuovo codice; devono ricomparire risultato valido e ack. Il timeout del client non è un retry né una garanzia che il server abbia interrotto il lavoro.
+
 ## Prove disponibili e passi successivi
 
 I test di integrazione coprono anche mancato instradamento, body invalido e riconsegna di un messaggio senza ack. Lo script sui container rende ripetibili le prove complete di flusso, persistenza, riconnessione e shutdown: comandi e condizioni d'uso sono in [sviluppo locale](../dev/sviluppo.md#test-e-collaudo).
 
-Il [collaudo del passo 2](../scripts/verify_step2.py) rende ripetibili trace unica, lettura del backlog e guasto del Collector. Le prove successive su dipendenza HTTP, concorrenza, cache, retry e raccolta centralizzata dei log restano nel [piano](../dev/progetto.md).
+Il [collaudo del passo 2](../scripts/verify_step2.py) rende ripetibili trace unica, lettura del backlog e guasto del Collector. Il [collaudo del passo 3](../scripts/verify_step3.py) automatizza successo, errore HTTP, timeout e recupero, ripristinando la configurazione iniziale. Concorrenza, cache, retry e raccolta centralizzata dei log restano nel [piano](../dev/progetto.md).

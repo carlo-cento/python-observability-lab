@@ -3,6 +3,7 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from functools import partial
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -13,14 +14,67 @@ import pytest_asyncio
 from opentelemetry.trace import SpanKind
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
-from observability_lab import api
+from observability_lab import api, upstream
 from observability_lab import worker as worker_module
 from observability_lab.contracts import CheckRequested
+from observability_lab.http_client import open_http_client
 from observability_lab.messaging import Broker, open_broker
 from observability_lab.settings import Settings
-from observability_lab.worker import Worker
+from observability_lab.worker import Worker, process_check
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
+
+
+@pytest.mark.parametrize("status", [200, 503])
+async def test_real_broker_to_http_upstream(
+    real_broker, real_client, tracing, remote_asgi, monkeypatch, status
+):
+    """Il risultato HTTP determina ack o reject dopo il passaggio nel broker reale."""
+    settled = asyncio.Event()
+    observed = []
+
+    def record_event(logger, event, outcome, **fields):
+        """Osserva il settlement dello specifico messaggio senza consumare la coda."""
+        if event in ("message_acked", "message_rejected"):
+            observed.append((event, fields["message_id"]))
+            settled.set()
+
+    monkeypatch.setattr(worker_module, "log_event", record_event)
+    app = upstream.create_app(
+        Settings(_env_file=None, upstream_delay_ms=0, upstream_status_code=status),
+        tracer_provider=tracing[0]["upstream"],
+    )
+    async with app.router.lifespan_context(app):
+        async with open_http_client(
+            real_broker.settings,
+            tracer_provider=tracing[0]["worker"],
+            transport=remote_asgi(app),
+        ) as client:
+            async with open_broker(
+                real_broker.settings,
+                "integration-worker",
+                tracer=tracing[0]["worker"].get_tracer("test"),
+            ) as worker_broker:
+                worker = Worker(worker_broker, partial(process_check, client=client))
+                await worker.start()
+                try:
+                    response = await real_client.post(
+                        "/checks", json={"code": "ABC123"}
+                    )
+                    assert response.status_code == 202
+                    await asyncio.wait_for(settled.wait(), timeout=5)
+                finally:
+                    await worker.stop()
+    expected = "message_acked" if status == 200 else "message_rejected"
+    assert observed == [(expected, response.json()["message_id"])]
+    spans = tracing[1].get_finished_spans()
+    assert len(spans) == 6
+    assert len({s.context.trace_id for s in spans}) == 1
+    http = next(s for s in spans if s.kind == SpanKind.CLIENT)
+    remote = next(s for s in spans if s.name == "GET /lookup")
+    assert remote.parent.span_id == http.context.span_id
+    assert remote.parent.is_remote
+    assert await real_broker.queue.get(fail=False, timeout=5) is None
 
 
 @pytest_asyncio.fixture
