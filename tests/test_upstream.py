@@ -133,7 +133,7 @@ def test_building_upstream_does_not_start_threads(monkeypatch):
 )
 @pytest.mark.asyncio
 async def test_worker_calls_once_and_settles_after_http(
-    broker, message, tracing, scenario, caplog
+    broker, message, tracing, scenario, caplog, consumer
 ):
     """Solo una risposta valida consente l'ack; ogni guasto viene scartato."""
     calls = []
@@ -169,9 +169,9 @@ async def test_worker_calls_once_and_settles_after_http(
         tracer_provider=tracing[0]["worker"],
         transport=httpx.MockTransport(respond),
     ) as client:
-        await Worker(broker, partial(process_check, client=client)).handle_message(
-            message
-        )
+        worker = Worker(broker, partial(process_check, client=client))
+        async with consumer(worker) as callback:
+            await callback(message)
     assert client.is_closed
     assert len(calls) == 1
     spans = tracing[1].get_finished_spans()

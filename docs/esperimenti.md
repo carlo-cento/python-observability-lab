@@ -2,22 +2,22 @@
 
 [Indice della guida](README.md) · [Architettura](architettura.md) · [Messaggistica](messaggistica.md) · [Glossario](glossario.md)
 
-Queste prove aiutano a osservare il comportamento dei passi 1, 2 e 3. Eseguire i comandi dalla radice del repository, dopo l'[avvio dei servizi](../dev/sviluppo.md#avvio-dei-servizi). Usare un laboratorio senza altre richieste in corso; per le prove di persistenza partire dalla coda vuota. Salvo gli esperimenti HTTP dedicati, mantenere upstream nello scenario di successo predefinito.
+Queste prove aiutano a osservare il comportamento dei passi 1–4. Eseguire i comandi dalla radice del repository, dopo l'[avvio dei servizi](../dev/sviluppo.md#avvio-dei-servizi). Usare un laboratorio senza altre richieste in corso; per le prove di persistenza partire dalla coda vuota. Salvo gli esperimenti HTTP dedicati, mantenere upstream nello scenario di successo predefinito.
 
 La console RabbitMQ è disponibile con i valori predefiniti su [localhost:15672](http://localhost:15672), con credenziali locali `lab` / `lab`. Gli indirizzi e le credenziali negli esempi di questa pagina usano i default: se sono stati modificati, adeguarli secondo la [configurazione](../dev/sviluppo.md#configurazione). Osservare la coda `lab.checks.worker` senza usare la funzione di consumo della console.
 
 ## Seguire una richiesta
 
-Inviare `POST /checks` dall'[interfaccia dell'API](http://localhost:8000/docs), con `{"code":"ABC123"}`. Annotare `request_id` e `message_id` restituiti con `202`.
+Inviare `POST /checks` dall'[interfaccia dell'API](http://localhost:8000/docs), con `{"codes":["ABC123"]}`. Annotare `request_id` e il `message_id` del primo elemento di `items`, restituiti con `202`.
 
 In alternativa, da PowerShell:
 
 ```powershell
-$response = Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 -Method Post -Uri http://localhost:8000/checks -ContentType 'application/json' -Body '{"code":"ABC123"}'
+$response = Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 -Method Post -Uri http://localhost:8000/checks -ContentType 'application/json' -Body '{"codes":["ABC123"]}'
 $response.StatusCode
 $accepted = $response.Content | ConvertFrom-Json
 $accepted
-docker compose logs --no-color api worker | Select-String -SimpleMatch $accepted.message_id
+docker compose logs --no-color api worker | Select-String -SimpleMatch $accepted.items[0].message_id
 ```
 
 Da una shell POSIX:
@@ -25,7 +25,7 @@ Da una shell POSIX:
 ```sh
 curl -i --max-time 10 http://localhost:8000/checks \
   -H 'Content-Type: application/json' \
-  -d '{"code":"ABC123"}'
+  -d '{"codes":["ABC123"]}'
 docker compose logs --no-color api worker | rg '<message_id>'
 ```
 
@@ -77,7 +77,7 @@ Con API e worker attivi, fermare solo il broker:
 docker compose stop rabbitmq
 ```
 
-Inviare una richiesta dall'interfaccia dell'API. Con i timeout predefiniti, l'API deve rispondere `503` entro il limite operativo. Un esito incerto non prova che il broker non abbia ricevuto il messaggio: conservare gli identificativi e verificare i log prima di ripetere una richiesta.
+Inviare una richiesta dall'interfaccia dell'API. Con i timeout predefiniti, l'API deve rispondere `503` entro il limite operativo. Leggere lo `status` del singolo elemento. `failed` indica qui che il canale era indisponibile prima del publish. Se la connessione cade durante il publish, `unknown` indica che il broker potrebbe aver ricevuto il messaggio. Conservare gli identificativi per cercarli nei log.
 
 Ripristinare RabbitMQ senza riavviare API e worker:
 
@@ -96,33 +96,45 @@ Aprire [Jaeger](http://localhost:16686), selezionare il servizio `api` e cercare
 La trace contiene sei operazioni:
 
 ```text
-POST /checks → publish lab.checks → consume lab.checks.worker → process_check
-                                                              └─ GET → GET /lookup
+POST /checks → lab.checks,check.requested send → lab.checks receive → process_check
+                                                                    └─ GET → GET /lookup
 ```
 
-Controllare che il producer sia figlio dello span HTTP, il consumer figlio remoto del producer e `process_check` figlio del consumer. Lo span client `GET` è figlio dell'handler; `GET /lookup` ne eredita il contesto remoto. I servizi sono `api` per i primi due span, `worker` per i tre successivi e `upstream` per l'ultimo. L'assenza di errori e il `202` riguardano la pubblicazione; il log `message_acked` documenta separatamente la conferma del consumo.
+Controllare che il producer sia figlio dello span HTTP, il consumer figlio remoto del producer e `process_check` figlio del consumer. Lo span client `GET` è figlio dell'handler e `GET /lookup` ne eredita il contesto remoto. I servizi sono `api` per i primi due span, `worker` per i tre successivi e `upstream` per l'ultimo. Il `202` conferma la pubblicazione. Per verificare l'elaborazione, cercare `lab.upstream.result=ok` sullo span dell'handler e il log `message_acked` per lo stesso messaggio.
 
 ## Interrompere e ripristinare la propagazione
 
-Questo esercizio modifica temporaneamente **una sola riga** del codice; preservare ogni altra modifica locale e ripristinare la riga al termine, anche se una verifica fallisce.
+La propagazione è ora automatica: non c'è più una riga di inject applicativo da commentare. Disabilitare temporaneamente il propagatore nella **sola API** tramite `OTEL_PROPAGATORS=none`. Compose inoltra questa variabile soltanto all'API; worker e upstream continuano a propagare tra loro. Gli span AMQP vengono comunque creati.
 
-1. In [messaging.py](../src/observability_lab/messaging.py), dentro `Broker.publish`, commentare soltanto `TraceContextTextMapPropagator().inject(message.headers)`.
-2. Ricostruire l'API e verificare il controllo negativo:
+Da PowerShell, conservando e ripristinando l'eventuale variabile precedente anche su errore:
 
-   ```sh
-   docker compose up --build -d --no-deps api
-   uv run --locked python -u scripts/verify_step2.py --expect-disconnected
-   ```
+```powershell
+$labPreviousPropagators = $env:OTEL_PROPAGATORS
+try {
+    $env:OTEL_PROPAGATORS = 'none'
+    docker compose up -d --no-deps --force-recreate api
+    uv run --locked python -u scripts/verify_step2.py --expect-disconnected
+} finally {
+    if ($null -eq $labPreviousPropagators) {
+        Remove-Item Env:OTEL_PROPAGATORS -ErrorAction SilentlyContinue
+    } else {
+        $env:OTEL_PROPAGATORS = $labPreviousPropagators
+    }
+    docker compose up -d --no-deps --force-recreate api
+}
+```
 
-   Lo script attende l'API pronta, pubblica un nuovo messaggio e mostra due link: una trace contiene HTTP e producer, l'altra consumer, handler e i due span HTTP verso upstream. `request_id` e `message_id` restano correlabili; i `trace_id` sono diversi.
-3. Ripristinare la riga di inject e ricostruire nuovamente l'API:
+Da una shell POSIX, usando una variabile valida soltanto per il comando e un ripristino all'uscita dal sottoprocesso shell:
 
-   ```sh
-   docker compose up --build -d --no-deps api
-   uv run --locked python -u scripts/verify_step2.py
-   ```
+```sh
+(
+  trap 'docker compose up -d --no-deps --force-recreate api' EXIT
+  OTEL_PROPAGATORS=none docker compose up -d --no-deps --force-recreate api
+  uv run --locked python -u scripts/verify_step2.py --expect-disconnected
+)
+```
 
-   Il percorso deve tornare unito. Questa seconda modalità esegue anche backlog e guasto del Collector, interrompendo temporaneamente i servizi come descritto nel [collaudo](../dev/sviluppo.md#collaudo-dei-servizi-in-container).
+Lo script mostra due link: una trace contiene HTTP e producer, l'altra consumer, handler e i due span HTTP verso upstream. Gli ID applicativi restano correlabili; i trace ID sono diversi. Dopo il ripristino, eseguire `uv run --locked python -u scripts/verify_step2.py`: il percorso torna unito e vengono verificate anche backlog e indisponibilità del Collector. Partire da propagazione attiva nella configurazione iniziale; `restart` non rilegge l'ambiente.
 
 ## Misurare l'attesa con il worker fermo
 
@@ -140,7 +152,7 @@ docker compose start worker
 
 Nella trace controllare `lab.sent_at`, `lab.received_at`, `lab.delivery_latency_ms` e gli eventi `message_received`, `processing_started`, `processing_finished`, `message_acked`. Il producer termina dopo il confirm; il consumer inizia alla consegna successiva e non viene retrodatato all'invio. L'intervallo fra invio e ricezione rende leggibile il backlog.
 
-Il laboratorio usa **prefetch uno**, senza un ulteriore limite di concorrenza: l'intervallo ricezione → handler, `lab.worker_wait_ms`, comprende soprattutto la validazione. La latenza invio → ricezione comprende rete e attesa nel broker, con orologi confrontabili; non isola il solo tempo in coda. Non confondere questa stima con la durata dello span di consumo. Vedere [lettura dei tempi](messaggistica.md#leggere-i-tempi).
+I default sono **prefetch 4 e concorrenza 2**. Con un solo messaggio `lab.worker_wait_ms` comprende soprattutto la validazione; con un batch può includere l'attesa dello slot. La latenza invio → ricezione comprende rete e attesa nel broker, con orologi confrontabili; non isola il solo tempo in coda. Non confonderla con la durata del consumer. Vedere [lettura dei tempi](messaggistica.md#leggere-i-tempi).
 
 ## Spegnere il Collector
 
@@ -162,7 +174,39 @@ La nuova trace deve comparire in Jaeger. La sua persistenza rimane in memoria: r
 
 Con upstream nello scenario predefinito, inviare una richiesta e seguire il suo `message_id` fino all'ack. Nella trace confrontare lo span `process_check` con gli span `GET` e `GET /lookup`: il server attende circa 500 ms tramite `asyncio.sleep`, senza bloccare l'event loop. Quella durata fa parte dell'elaborazione del worker e rappresenta attesa di rete per il chiamante. Non va sommata alla durata dell'handler, che già la comprende.
 
-Il log `upstream_result` e l'attributo `lab.upstream.result=ok` mostrano il risultato dimostrativo. I tempi di consegna AMQP restano distinti da questa attesa, come spiegato nella [lettura dei tempi](messaggistica.md#leggere-i-tempi). Prefetch rimane uno; le prove con più lavori concorrenti arriveranno al passo 4.
+Il log `upstream_result` e l'attributo `lab.upstream.result=ok` mostrano il risultato dimostrativo. I tempi di consegna AMQP restano distinti da questa attesa, come spiegato nella [lettura dei tempi](messaggistica.md#leggere-i-tempi). Con più codici si osservano rami fratelli e span HTTP sovrapposti, entro i limiti del worker.
+
+## Confrontare prefetch e concorrenza
+
+Con coda vuota e timeout HTTP predefinito, eseguire:
+
+```sh
+uv run --locked python -u scripts/verify_step4.py
+```
+
+Il collaudo imposta upstream a successo dopo 500 ms, ferma il worker, pubblica sei codici incluso un duplicato e accumula almeno un secondo di backlog. Confronta quattro configurazioni:
+
+| Prefetch | Concorrenza | Osservazione attesa |
+|---|---|---|
+| 1 | 1 | Handler seriali; l'attesa resta soprattutto prima della ricezione |
+| 4 | 1 | Handler seriali; fino a tre consegne attendono lo slot nel worker |
+| 4 | 2 | Due handler sovrapposti; altre consegne possono attendere nel worker |
+| 2 | 2 | Due handler sovrapposti, con uno slot per ogni consegna ammessa dal prefetch |
+
+Ogni trace contiene 31 span: uno HTTP iniziale e cinque per ciascuna posizione. I producer sono fratelli; ogni consumer eredita il proprio producer remoto. Seguire i message ID, non soltanto il codice, perché i duplicati rappresentano lavori distinti. Le risposte HTTP confermate non promettono l'ordine di completamento.
+
+Lo script mostra i link Jaeger, conta gli handler sovrapposti e riporta attesa locale e latenza di consegna. Verifica ogni ack e l'assenza di messaggi residui; nel `finally` ricrea worker e upstream con i valori iniziali della configurazione Compose, senza riscrivere `.env` o eliminare il volume. Le durate includono il riavvio del consumer: confrontare separatamente le due attese, senza ricavarne un tempo puro nel broker.
+
+## Bloccare temporaneamente l'event loop
+
+Questa prova modifica soltanto il worker. Preservare ogni altra modifica locale e ripristinare esattamente le righe introdotte al termine.
+
+1. In `process_check`, dopo la docstring e prima della chiamata HTTP, aggiungere `await asyncio.sleep(1)`. Ricostruire soltanto il worker con `docker compose up --build -d --no-deps worker`.
+2. Inviare `{"codes":["BLOCK-A","BLOCK-B","BLOCK-C","BLOCK-D"]}` e osservare gli span `process_check`: due lavori possono avanzare durante le attese.
+3. Aggiungere temporaneamente `import time` e sostituire soltanto l'attesa introdotta con `time.sleep(1)`. Ricostruire il worker e ripetere lo stesso batch. Durante il blocco l'event loop del worker non può eseguire altri callback o elaborare le risposte HTTP già arrivate. Gli span di queste operazioni possono durare di più e i timeout possono scadere.
+4. Rimuovere l'attesa aggiunta e l'import temporaneo, preservando il resto del codice. Ricostruire il worker e ripetere una richiesta: deve ricomparire il comportamento iniziale.
+
+Lo span HTTP client aiuta a distinguere l'attesa simulata nel worker dall'attesa di upstream. Non introdurre questa modalità nella configurazione permanente del servizio.
 
 ## Forzare errore HTTP e timeout
 
@@ -176,4 +220,4 @@ Il reject usa `requeue=False`: in assenza di DLQ quel messaggio è scartato. Rip
 
 I test di integrazione coprono anche mancato instradamento, body invalido e riconsegna di un messaggio senza ack. Lo script sui container rende ripetibili le prove complete di flusso, persistenza, riconnessione e shutdown: comandi e condizioni d'uso sono in [sviluppo locale](../dev/sviluppo.md#test-e-collaudo).
 
-Il [collaudo del passo 2](../scripts/verify_step2.py) rende ripetibili trace unica, lettura del backlog e guasto del Collector. Il [collaudo del passo 3](../scripts/verify_step3.py) automatizza successo, errore HTTP, timeout e recupero, ripristinando la configurazione iniziale. Concorrenza, cache, retry e raccolta centralizzata dei log restano nel [piano](../dev/progetto.md).
+Il [collaudo del passo 2](../scripts/verify_step2.py) verifica trace unica, backlog e guasto del Collector. Il [passo 3](../scripts/verify_step3.py) automatizza successo, errore HTTP, timeout e recupero; il [passo 4](../scripts/verify_step4.py) batch, concorrenza e attese. Cache, retry e raccolta centralizzata dei log restano nel [piano](../dev/progetto.md).

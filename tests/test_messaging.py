@@ -62,6 +62,9 @@ async def test_publish_errors_are_not_retried(
     with pytest.raises(PublicationFailed) as failure:
         await broker.publish(CheckRequested(code="ABC123"), "request-1", "message-1")
     assert failure.value.reason == reason
+    assert failure.value.outcome == (
+        "failed" if reason in ("unroutable", "negative_confirmation") else "unknown"
+    )
     broker.exchange.publish.assert_awaited_once()
 
 
@@ -89,3 +92,25 @@ async def test_timeout_also_bounds_wait_for_reconnection(broker: Broker) -> None
                 CheckRequested(code="ABC123"), "request-1", "message-1"
             )
     broker.exchange.publish.assert_not_awaited()
+
+
+@pytest.mark.parametrize("after_send", [False, True])
+@pytest.mark.asyncio
+async def test_outer_timeout_classifies_whether_publish_was_attempted(
+    broker, after_send
+):
+    """Un timeout prima di publish non ha la stessa incertezza di un confirm perso."""
+
+    async def blocked(*args, **kwargs):
+        """Simula attesa illimitata di riconnessione o conferma."""
+        await asyncio.Event().wait()
+
+    broker.settings.operation_timeout = 0.01
+    if after_send:
+        broker.exchange.publish.side_effect = blocked
+    else:
+        broker.channel.ready.side_effect = blocked
+    with pytest.raises(PublicationFailed) as failure:
+        await broker.publish(CheckRequested(code="A"), "r", "m")
+    assert failure.value.reason == "confirmation_timeout"
+    assert failure.value.outcome == ("unknown" if after_send else "failed")

@@ -4,7 +4,7 @@
 
 Definizioni dei termini introdotti nella guida e nei documenti di sviluppo, raccolte per argomento. I nomi inglesi e gli identificativi del codice permettono di ritrovare una voce anche con la ricerca nella pagina.
 
-Il sistema attuale comprende i **passi 0, 1, 2 e 3**. Le voci indicate come **previste** spiegano concetti già citati nel [piano](../dev/progetto.md), ancora da implementare. Lo [stato dello sviluppo](../dev/stato.md) resta il riferimento per l'avanzamento.
+Il sistema attuale comprende i **passi 0–4**. Le voci indicate come **previste** spiegano concetti già citati nel [piano](../dev/progetto.md), ancora da implementare. Lo [stato dello sviluppo](../dev/stato.md) resta il riferimento per l'avanzamento.
 
 ## Indice per argomento
 
@@ -32,19 +32,19 @@ HTTP è il protocollo di richiesta e risposta usato per comunicare con l'API. Il
 
 ### Endpoint e metodo HTTP
 
-Un endpoint è un punto di accesso a un'operazione dell'API, identificato da metodo e percorso. `POST /checks` riceve un codice da elaborare; `POST` è il metodo e `/checks` il percorso.
+Un endpoint è un punto di accesso a un'operazione dell'API, identificato da metodo e percorso. `POST /checks` riceve un batch di codici; `POST` è il metodo e `/checks` il percorso.
 
 ### Codice di stato HTTP
 
-Numero che descrive l'esito della richiesta. Nell'API `202 Accepted` indica pubblicazione confermata e instradata, `422` input non valido e `503 Service Unavailable` pubblicazione fallita o dal successo non accertabile. Upstream restituisce `200` per un risultato valido oppure `503` per l'errore simulato. I dettagli sono nel [contratto dell'API](messaggistica.md#contratto-http) e nel [contratto upstream](messaggistica.md#consultazione-http-e-risultato).
+Numero che descrive l'esito della richiesta. Nell'API `202 Accepted` indica tutte le pubblicazioni confermate e instradate, `422` input non valido e `503 Service Unavailable` batch interrotto per fallimento o incertezza. Upstream restituisce `200` per un risultato valido oppure `503` per l'errore simulato. I dettagli sono nel [contratto dell'API](messaggistica.md#contratto-http) e nel [contratto upstream](messaggistica.md#consultazione-http-e-risultato).
 
 ### Contratto e validazione
 
-Il contratto stabilisce struttura e vincoli dei dati scambiati. La validazione controlla che i dati li rispettino prima di usarli. `CheckRequested` richiede un `code` testuale non vuoto, elimina gli spazi esterni e rifiuta campi aggiuntivi.
+Il contratto stabilisce struttura e vincoli dei dati scambiati. `ChecksRequested` valida da 1 a 20 codici HTTP prima di pubblicare; `CheckRequested` descrive il singolo codice AMQP/upstream. Ogni codice è testuale, non vuoto dopo il trim; entrambi i contratti rifiutano campi aggiuntivi.
 
 ### Body o payload
 
-Contenuto applicativo di una richiesta o di un messaggio. Oggi il body HTTP e quello AMQP contengono il codice, per esempio `{"code":"ABC123"}`. Identificativi e istante di invio viaggiano separatamente come metadati AMQP.
+Contenuto applicativo di una richiesta o di un messaggio. Il body HTTP contiene `{"codes":["ABC123"]}`; ogni messaggio AMQP contiene un solo `{"code":"ABC123"}`. Identificativi e istante di invio viaggiano separatamente come metadati AMQP.
 
 ### Header, proprietà e metadati
 
@@ -100,7 +100,7 @@ Il consumer è la sottoscrizione che riceve consegne da una coda; il worker è i
 
 ### Messaggio
 
-Unità di dati pubblicata sul broker, composta da body e metadati. Oggi una richiesta HTTP produce un messaggio per un solo codice; il batch di più codici è previsto al passo 4.
+Unità di dati pubblicata sul broker, composta da body e metadati. Una richiesta HTTP produce un messaggio per ogni posizione del batch, anche quando un codice si ripete.
 
 ### Exchange e topic exchange
 
@@ -132,7 +132,7 @@ Librerie Python per comunicare con RabbitMQ. Il progetto usa l'API asincrona di 
 
 ### Prefetch e messaggi in volo
 
-Il prefetch limita le consegne che possono restare senza ack. Qui `prefetch_count=1` consente al consumer una sola consegna non confermata alla volta. Aumentarlo può spostare attesa dal broker al worker; il limite di elaborazioni concorrenti è un controllo distinto.
+Il prefetch limita le consegne senza settlement: il default è 4. Il limite degli handler concorrenti è separato e vale 2. Aumentare il prefetch può spostare attesa dal broker al worker; se è inferiore alla concorrenza limita anche gli handler effettivamente attivabili.
 
 ### Delivery tag
 
@@ -202,9 +202,9 @@ Un errore transitorio può risolversi in un tentativo successivo, come un'indisp
 
 Coda destinata a raccogliere messaggi non più elaborabili secondo la politica adottata, per esempio dopo l'esaurimento dei retry. Deve essere configurata esplicitamente: oggi non è presente e i rifiuti con `requeue=False` vengono scartati.
 
-### Batch e pubblicazione parziale — previsti, passo 4
+### Batch e pubblicazione parziale
 
-Un batch raggruppa più elementi in una richiesta. Nel piano ogni codice produrrà un messaggio distinto. La pubblicazione è parziale se solo alcuni messaggi risultano pubblicati: la risposta e il comportamento alla ripetizione della richiesta sono ancora da definire.
+Un batch raggruppa più elementi in una richiesta. Ogni posizione produce un messaggio distinto. L'API pubblica in ordine e si ferma al primo problema, senza annullare i successi precedenti. Il riepilogo distingue `published`, `failed`, `unknown` e `not_attempted`; un 202 richiede tutti gli elementi confermati. Ripetere la richiesta genera nuovi ID e può duplicare il lavoro. Il [contratto](messaggistica.md#pubblicazione-fallita-o-incerta) descrive gli esiti.
 
 ## Asincronia e ciclo di vita
 
@@ -225,6 +225,14 @@ L'event loop coordina l'esecuzione delle attività asincrone e la ripresa dopo l
 ### Concorrenza e parallelismo
 
 La concorrenza permette a più lavori di avanzare nello stesso intervallo, alternandosi durante le attese. Il parallelismo esegue lavoro simultaneamente su risorse di calcolo diverse. L'uso di `asyncio` permette concorrenza senza implicare parallelismo del codice Python.
+
+### Semaforo e slot
+
+Un semaforo limita quante attività possono entrare contemporaneamente in una sezione del programma. Il worker acquisisce uno slot prima di validazione e handler e lo rilascia prima di ack/reject. I callback già ricevuti possono attendere uno slot mantenendo aperto il proprio consumer span.
+
+### Orologio monotono
+
+Orologio locale adatto a misurare intervalli, che non risente delle correzioni dell'ora civile. Il worker lo usa per `lab.worker_wait_ms`; i timestamp UTC rimangono necessari per confrontare invio e ricezione tra processi.
 
 ### Task e cancellazione
 
@@ -264,7 +272,7 @@ La correlazione collega eventi relativi alla stessa richiesta o allo stesso mess
 
 ### request_id
 
-Identifica la richiesta HTTP. Oggi una richiesta produce un messaggio; con il futuro batch, più messaggi della stessa richiesta condivideranno questo ID.
+Identifica la richiesta HTTP ed è condiviso da tutti i messaggi del batch.
 
 ### message_id
 
@@ -300,7 +308,7 @@ Il tracing distribuito collega le operazioni di una richiesta attraverso process
 
 ### Span, parent e attributi
 
-Uno span rappresenta un'operazione con inizio, fine e contesto. La relazione con un parent ne esprime il legame causale; gli attributi aggiungono dettagli e gli eventi registrano fatti in un istante. Più pubblicazioni della stessa richiesta potranno generare rami fratelli.
+Uno span rappresenta un'operazione con inizio, fine e contesto. La relazione con un parent ne esprime il legame causale; gli attributi aggiungono dettagli e gli eventi registrano fatti in un istante. Le pubblicazioni dello stesso batch generano rami fratelli: ogni consumer eredita il proprio producer remoto.
 
 ### trace_id e span_id
 
@@ -320,7 +328,7 @@ Header standard del W3C Trace Context che trasporta informazioni come `trace_id`
 
 ### Instrumentazione manuale e automatica
 
-L'instrumentazione aggiunge la produzione di telemetria al codice. Quella manuale crea esplicitamente span e propagazione; quella automatica li aggiunge tramite integrazioni delle librerie. HTTP usa le integrazioni ufficiali FastAPI e HTTPX; AMQP resta manuale fino alle verifiche del passo 4, poi il piano prevede la sostituzione evitando span duplicati.
+L'instrumentazione aggiunge telemetria al codice. Quella manuale crea esplicitamente span e propagazione; quella automatica li aggiunge tramite integrazioni delle librerie. Il laboratorio usa FastAPI, HTTPX e aio-pika ufficiali; mantiene lo span applicativo `process_check` e arricchisce il consumer corrente. I wrapper aio-pika sono globali al processo, mentre i provider restano espliciti per servizio.
 
 ### OpenTelemetry API e SDK
 
@@ -467,7 +475,7 @@ Esecuzione automatica di controlli quando si integrano modifiche al repository. 
 | Termini | Differenza utile per il ripasso |
 |---|---|
 | Publisher confirm / consumer ack | Il broker conferma la pubblicazione; il worker conferma la gestione della consegna. |
-| `202` / lavoro completato | La richiesta ha prodotto una pubblicazione confermata e instradata; il lavoro può essere ancora in attesa. |
+| `202` / lavoro completato | Tutte le pubblicazioni sono confermate e instradate; i lavori possono essere ancora in attesa. |
 | Durable / messaggio persistente / volume | Si conservano rispettivamente la topologia, il contenuto pubblicato e i dati oltre la ricreazione del container, nelle condizioni della prova. |
 | `message_id` / delivery tag | Il primo identifica il messaggio; il secondo una consegna sul relativo canale. |
 | Riconnessione / riconsegna / retry | Si recupera un collegamento, si riceve di nuovo un messaggio oppure si decide un nuovo tentativo applicativo. |

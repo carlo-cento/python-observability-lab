@@ -6,10 +6,12 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from observability_lab import worker as worker_module
 from observability_lab.http_client import open_http_client
 from observability_lab.messaging import Broker
+from observability_lab.settings import Settings
 from observability_lab.worker import Worker
 
 
@@ -187,11 +189,14 @@ async def test_cancelled_processing_leaves_message_unacked(
 
 
 @pytest.mark.asyncio
-async def test_start_uses_manual_ack_and_prefetch_one(broker: Broker) -> None:
-    """Il primo passo limita a uno i messaggi in volo, senza ack automatici."""
+async def test_start_uses_manual_ack_and_configured_prefetch(broker: Broker) -> None:
+    """QoS segue la configurazione mentre il settlement resta esplicito."""
     worker = Worker(broker, AsyncMock())
     await worker.start()
-    assert broker.channel.set_qos.await_args.kwargs["prefetch_count"] == 1
+    assert (
+        broker.channel.set_qos.await_args.kwargs["prefetch_count"]
+        == broker.settings.worker_prefetch
+    )
     assert broker.queue.consume.await_args.kwargs["no_ack"] is False
     await worker.stop()
     broker.queue.cancel.assert_awaited_once()
@@ -216,3 +221,163 @@ async def test_shutdown_has_deadline_even_when_disconnected(
     await worker.handle_message(message)
     message.ack.assert_not_awaited()
     message.reject.assert_not_awaited()
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+@pytest.mark.asyncio
+async def test_handler_concurrency_is_bounded(broker, message, limit):
+    """Altri callback ricevuti attendono lo slot senza entrare nell'handler."""
+    broker.settings.worker_concurrency = limit
+    entered, release = asyncio.Event(), asyncio.Event()
+    active = maximum = calls = 0
+
+    async def handler(check):
+        """Osserva quante elaborazioni possono restare contemporaneamente attive."""
+        nonlocal active, maximum, calls
+        active += 1
+        calls += 1
+        maximum = max(maximum, active)
+        if calls == limit:
+            entered.set()
+        try:
+            await release.wait()
+        finally:
+            active -= 1
+
+    worker = Worker(broker, handler)
+    tasks = [asyncio.create_task(worker.handle_message(message)) for _ in range(4)]
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        assert calls == limit
+        assert len(worker.tasks) == 4
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), 1)
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert maximum == limit
+    assert calls == 4
+    assert not worker.tasks
+
+
+@pytest.mark.parametrize("cancel_waiter", [False, True])
+@pytest.mark.asyncio
+async def test_shutdown_drains_or_cancels_waiting_callbacks(
+    broker, message, cancel_waiter
+):
+    """Lo stop include i callback ricevuti che non hanno ancora uno slot."""
+    broker.settings.worker_concurrency = 1
+    broker.settings.shutdown_timeout = 0.02 if cancel_waiter else 1
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def handler(check):
+        """Tiene occupato lo slot mentre viene accettata una seconda consegna."""
+        calls.append(check.code)
+        entered.set()
+        await release.wait()
+
+    second = type(message)(
+        **{
+            **vars(message),
+            "message_id": "second",
+            "ack": AsyncMock(),
+            "reject": AsyncMock(),
+        }
+    )
+    worker = Worker(broker, handler)
+    first_task = asyncio.create_task(worker.handle_message(message))
+    await asyncio.wait_for(entered.wait(), 1)
+    second_task = asyncio.create_task(worker.handle_message(second))
+    await asyncio.sleep(0)
+    stopping = asyncio.create_task(worker.stop())
+    try:
+        if not cancel_waiter:
+            await asyncio.sleep(0)
+            assert not stopping.done()
+            release.set()
+        await asyncio.wait_for(stopping, 1)
+        await asyncio.gather(first_task, second_task, return_exceptions=True)
+    finally:
+        release.set()
+        await asyncio.gather(first_task, second_task, stopping, return_exceptions=True)
+    assert calls == ["ABC123"] * (1 if cancel_waiter else 2)
+    for delivery in (message, second):
+        if cancel_waiter:
+            delivery.ack.assert_not_awaited()
+        else:
+            delivery.ack.assert_awaited_once()
+        delivery.reject.assert_not_awaited()
+    assert not worker.tasks
+
+
+@pytest.mark.asyncio
+async def test_handler_slot_is_released_before_slow_settlement(broker, message):
+    """Un ack lento occupa prefetch ma non impedisce l'uso dello slot handler."""
+    broker.settings.worker_concurrency = 1
+    ack_started, finish_ack = asyncio.Event(), asyncio.Event()
+
+    async def ack():
+        """Mantiene la prima consegna in attesa del settlement."""
+        ack_started.set()
+        await finish_ack.wait()
+
+    message.ack.side_effect = ack
+    other = type(message)(
+        **{**vars(message), "ack": AsyncMock(), "reject": AsyncMock()}
+    )
+    handler = AsyncMock()
+    worker = Worker(broker, handler)
+    task = asyncio.create_task(worker.handle_message(message))
+    try:
+        await asyncio.wait_for(ack_started.wait(), 1)
+        await asyncio.wait_for(worker.handle_message(other), 1)
+        assert handler.await_count == 2
+        assert not task.done()
+    finally:
+        finish_ack.set()
+        await task
+
+
+@pytest.mark.parametrize("failure", ["error", "cancel"])
+@pytest.mark.asyncio
+async def test_failed_or_cancelled_handler_releases_slot(broker, message, failure):
+    """Uno slot resta utilizzabile dopo errore o cancellazione dell'handler."""
+    broker.settings.worker_concurrency = 1
+    handler = AsyncMock(
+        side_effect=[
+            ValueError("failure") if failure == "error" else asyncio.CancelledError(),
+            None,
+        ]
+    )
+    worker = Worker(broker, handler)
+    try:
+        await worker.handle_message(message)
+    except asyncio.CancelledError:
+        assert failure == "cancel"
+    await asyncio.wait_for(worker.handle_message(message), 1)
+    assert handler.await_count == 2
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"worker_prefetch": 0},
+        {"worker_prefetch": -1},
+        {"worker_prefetch": 65536},
+        {"worker_concurrency": 0},
+        {"worker_concurrency": -1},
+    ],
+)
+def test_worker_limits_must_be_positive(values):
+    """Il prefetch non accetta zero, che significherebbe consegne illimitate."""
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, **values)
+
+
+def test_worker_limits_are_independent_and_read_environment(monkeypatch):
+    """Un prefetch inferiore alla concorrenza resta una configurazione valida."""
+    monkeypatch.setenv("LAB_WORKER_PREFETCH", "1")
+    monkeypatch.setenv("LAB_WORKER_CONCURRENCY", "3")
+    settings = Settings(_env_file=None)
+    assert (settings.worker_prefetch, settings.worker_concurrency) == (1, 3)

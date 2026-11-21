@@ -1,7 +1,7 @@
 name: observability-lab
 
 x-runtime: &runtime
-  image: observability-lab:step3
+  image: observability-lab:step4
   build: .
   stop_grace_period: 20s
   restart: "no"
@@ -60,6 +60,9 @@ services:
 
   api:
     <<: *application
+    environment:
+      <<: *application-environment
+      OTEL_PROPAGATORS: ${OTEL_PROPAGATORS:-tracecontext,baggage}
     ports:
       - "127.0.0.1:${LAB_API_PORT:-8000}:8000"
 
@@ -70,6 +73,8 @@ services:
       <<: *application-environment
       LAB_UPSTREAM_BASE_URL: "http://upstream:8000"
       LAB_UPSTREAM_TIMEOUT: ${LAB_UPSTREAM_TIMEOUT:-2}
+      LAB_WORKER_PREFETCH: ${LAB_WORKER_PREFETCH:-4}
+      LAB_WORKER_CONCURRENCY: ${LAB_WORKER_CONCURRENCY:-2}
     depends_on:
       rabbitmq:
         condition: service_healthy

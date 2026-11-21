@@ -100,6 +100,8 @@ Anche upstream usa l'endpoint OTLP interno; il worker riceve l'indirizzo fisso `
 | `LAB_OPERATION_TIMEOUT` | `5` s | Limite delle operazioni AMQP; per il publish comprende l'attesa del canale |
 | `LAB_RECONNECT_INTERVAL` | `2` s | Intervallo fra tentativi di recupero della connessione |
 | `LAB_SHUTDOWN_TIMEOUT` | `5` s | Tempo concesso al worker per fermare le consegne e drenare il lavoro |
+| `LAB_WORKER_PREFETCH` | `4` | Massimo numero di consegne senza settlement; intero fra 1 e 65535 |
+| `LAB_WORKER_CONCURRENCY` | `2` | Massimo numero di validazioni/handler attivi; intero positivo |
 | `LAB_API_PORT` | `8000` | Porta HTTP sul computer |
 | `LAB_AMQP_PORT` | `5672` | Porta AMQP sul computer |
 | `LAB_MANAGEMENT_PORT` | `15672` | Porta della console RabbitMQ sul computer |
@@ -111,6 +113,7 @@ Anche upstream usa l'endpoint OTLP interno; il worker riceve l'indirizzo fisso `
 | `LAB_UPSTREAM_DELAY_MS` | `500` ms | Ritardo intero non negativo prima della risposta di consultazione |
 | `LAB_UPSTREAM_STATUS_CODE` | `200` | Risposta simulata, soltanto `200` o `503` |
 | `LAB_UPSTREAM_PORT` | `8001` | Porta HTTP di upstream pubblicata sul computer |
+| `OTEL_PROPAGATORS` nella sola API Compose | `tracecontext,baggage` | Propagatori ufficiali; `none` serve al controllo negativo guidato |
 
 Se si cambiano porta AMQP o credenziali, aggiornare anche l'URL dei test locali. Per questo laboratorio usare credenziali semplici, senza caratteri riservati negli URL. Cambiare le credenziali iniziali non modifica gli utenti di un volume RabbitMQ già esistente.
 
@@ -120,7 +123,9 @@ Compose concede 20 secondi ad API, worker e upstream per l'arresto, 30 a RabbitM
 
 L'export usa HTTP/protobuf con `BatchSpanProcessor`, batch e coda di 256 span e invio ogni secondo. I servizi registrano tutte le trace; non configurano esportazione di metriche o log. Collector e Jaeger non sono prerequisiti per aprire il broker: un guasto della telemetria può perdere trace ma non deve impedire pubblicazione e consumo. I buffer e lo storage Jaeger sono in memoria.
 
-Le versioni fissate sono OpenTelemetry API/SDK/exporter HTTP `1.45.1`, instrumentazioni FastAPI e HTTPX `0.66b1`, `httpx 0.28.1`, Collector core `0.165.0` e Jaeger `2.23.0`. SDK e instrumentazioni richiedono le convenzioni `0.66b1`; non aggiornare isolatamente questi pacchetti. La configurazione del Collector è in [config/otel-collector.yaml](../config/otel-collector.yaml).
+Le versioni fissate sono OpenTelemetry API/SDK/exporter HTTP `1.45.1`, instrumentazioni FastAPI, HTTPX e aio-pika `0.66b1`, `httpx 0.28.1`, Collector core `0.165.0` e Jaeger `2.23.0`. SDK e instrumentazioni richiedono le convenzioni `0.66b1`; non aggiornare isolatamente questi pacchetti. La configurazione del Collector è in [config/otel-collector.yaml](../config/otel-collector.yaml).
+
+Il worker riceve da Compose entrambi i limiti, indipendenti: il prefetch controlla le consegne senza settlement e la concorrenza gli handler. Modificarli nell'ambiente o in `.env`, poi ricreare soltanto il worker con `docker compose up -d --no-deps --force-recreate worker`. `restart` non rilegge l'ambiente. I valori effettivi compaiono in `worker_started`; gli [esperimenti](../docs/esperimenti.md#confrontare-prefetch-e-concorrenza) spiegano il confronto.
 
 Se si cambia `LAB_OTLP_HTTP_PORT`, adeguare l'endpoint dei processi Python locali; quello interno di Compose resta invariato. Dopo un riavvio di Jaeger occorre generare nuove trace.
 
@@ -156,7 +161,7 @@ uv run --locked pydocstyle --convention=google src tests scripts
 uv build
 ```
 
-I test predefiniti non richiedono Docker; quelli marcati `integration` sono esclusi per default. Coprono pacchetto installato, contratti, pubblicazione e cause di fallimento, timeout, metadati, ordine handler → ack, reject, esiti incerti e shutdown. Le trace usano provider locali e un exporter in memoria: verificano parent, identità dei servizi, isolamento del contesto, timestamp invalidi, log correlati, cancellazione e ciclo di vita dell'exporter senza accedere alla rete. Un test in sottoprocesso verifica l'uscita effettiva dopo il budget di shutdown anche con export bloccato; un altro controlla la propagazione degli errori di chiusura.
+I test predefiniti non richiedono Docker; quelli marcati `integration` sono esclusi per default. Coprono batch validati prima di pubblicare, esiti parziali/certi/incerti, timeout, metadati, limiti concorrenti, attesa dello slot, ordine handler → ack, reject e drenaggio. Le trace usano provider locali ed exporter in memoria; le prove dei wrapper usano veri `Exchange` e `Queue`, con il solo trasporto simulato. Pubblicazione e consumo con provider diversi avvengono in fasi successive, perché l'instrumentazione aio-pika è globale al processo. Sono verificati parent, identità dei servizi, isolamento, timestamp/header invalidi, log, cancellazione e ripristino dei wrapper. Un test in sottoprocesso verifica l'uscita dopo il budget di shutdown anche con export bloccato.
 
 Le prove HTTP coprono contratto e configurazione dall'ambiente, healthcheck indipendente dallo scenario, una sola chiamata, scarto degli errori, riuso e chiusura del client. Le trace complete usano tre provider e un trasporto ASGI che isola il contesto del server: il parent deve provenire dagli header, come tra processi distinti. I timeout sono simulati esplicitamente nei test isolati; il timeout di rete reale viene verificato nei container.
 
@@ -175,7 +180,7 @@ Entrambi installano `uv 0.13.7`, Python dalla `.python-version` e le dipendenze 
 
 Il broker riusa immagine, credenziali locali e healthcheck di [compose.yaml](../compose.yaml), senza secret aggiuntivi. In caso di errore vengono mostrati i suoi log; al termine il job rimuove container, rete e volume del runner temporaneo. Questa pulizia è specifica della CI: in locale conservare il volume come descritto nelle [procedure di arresto](#arresto-e-modifiche-al-codice).
 
-La build verifica il pacchetto Python. La build Docker e gli script `verify_step1.py`, `verify_step2.py` e `verify_step3.py` restano nel [collaudo locale completo](#collaudo-dei-servizi-in-container). I nuovi test del tracing rientrano nei job esistenti: in CI non occorrono Collector o Jaeger. Per ogni esecuzione, verificare entrambi i job nella scheda Actions. La conferma dell'esito iniziale su GitHub è registrata nello [stato dello sviluppo](stato.md#8-novembre-2026--conferma-della-ci-su-github).
+La build verifica il pacchetto Python. La build Docker e gli script `verify_step1.py`–`verify_step4.py` restano nel [collaudo locale completo](#collaudo-dei-servizi-in-container). I test batch e tracing rientrano nei job esistenti: in CI non occorrono Collector o Jaeger. Per ogni esecuzione, verificare entrambi i job nella scheda Actions. La conferma dell'esito iniziale su GitHub è registrata nello [stato dello sviluppo](stato.md#8-novembre-2026--conferma-della-ci-su-github).
 
 ### Integrazione con RabbitMQ
 
@@ -188,6 +193,8 @@ Questi test esercitano il confine HTTP dell'app in processo tramite ASGI e Rabbi
 
 Altre due prove collegano il broker reale all'upstream ASGI, verificando sei span, parent HTTP remoto e ack/reject secondo la risposta `200` o `503`. In CI basta ancora il broker: non servono container upstream, Collector o Jaeger.
 
+Le prove batch verificano sei messaggi, incluso un codice ripetuto, 31 span nella stessa trace, parent remoto per ogni ramo e i limiti `(prefetch=1, concorrenza=3)` e `(4,2)`. Un'altra prova rimuove il binding dopo il primo confirm: il primo messaggio resta disponibile, il secondo fallisce e il terzo non viene tentato. La collaborazione simultanea dei processi applicativi è coperta dai collaudi in container.
+
 La prova di riconsegna attende il messaggio con un consumer e timeout di cinque secondi: dopo la chiusura della prima connessione, RabbitMQ può non averlo ancora riaccodato. `queue.get(timeout=5)` usa `basic.get` e può rispondere subito `QueueEmpty`; il timeout limita l'operazione, senza attendere che la coda si riempia. La pulizia elimina le sole risorse uniche del test anche se rimangono messaggi o consumer dopo un fallimento.
 
 ### Collaudo dei servizi in container
@@ -197,9 +204,10 @@ docker compose up --build -d
 uv run --locked python scripts/verify_step1.py
 uv run --locked python -u scripts/verify_step2.py
 uv run --locked python -u scripts/verify_step3.py
+uv run --locked python -u scripts/verify_step4.py
 ```
 
-Gli script leggono da ambiente e `.env` le porte HTTP e le credenziali della console: tutti usano API e console RabbitMQ; i passi 2 e 3 consultano anche Jaeger. Il passo 3 usa l'healthcheck di upstream. I nomi della topologia attesa sono fissi: usare i valori predefiniti descritti nella [guida alla messaggistica](../docs/messaggistica.md#topologia-e-contenuto-amqp). Per i passi 1 e 2 upstream deve rispondere con successo entro il timeout.
+Gli script leggono da ambiente e `.env` le porte HTTP e le credenziali della console: tutti usano API e console RabbitMQ; i passi 2–4 consultano anche Jaeger e i passi 3–4 usano l'healthcheck upstream. I nomi della topologia attesa sono fissi: usare i valori predefiniti descritti nella [guida alla messaggistica](../docs/messaggistica.md#topologia-e-contenuto-amqp). Per i passi 1 e 2 upstream deve rispondere con successo entro il timeout.
 
 Lo script [verify_step1.py](../scripts/verify_step1.py) **interrompe temporaneamente i servizi**. Eseguirlo senza altre richieste in corso, partendo dalla coda vuota e con i timeout predefiniti: la prova a broker spento attende una risposta entro 7 secondi, coerente con il timeout operativo di 5 secondi.
 
@@ -210,6 +218,8 @@ Conserva il volume e tenta di ripristinare i servizi anche in caso di errore. Co
 Anche [verify_step2.py](../scripts/verify_step2.py) **interrompe temporaneamente i servizi** e richiede coda vuota, un consumer, topologia e timeout predefiniti, senza richieste concorrenti. Verifica sei span, parent e servizi tramite l'API Jaeger v3, collegamento ai log, backlog con worker fermo almeno cinque secondi, pubblicazione e ack con Collector spento, uscita di API/worker/upstream con codice zero e recupero del tracing. Non rimuove container o volume RabbitMQ. La modalità `--expect-disconnected` serve soltanto al [controllo negativo guidato](../docs/esperimenti.md#interrompere-e-ripristinare-la-propagazione).
 
 [verify_step3.py](../scripts/verify_step3.py) richiede coda vuota, un consumer e timeout HTTP di 2 s, senza richieste concorrenti. Esegue successo a 500 ms, `503` a 500 ms, timeout con ritardo di 3500 ms e recupero. Verifica settlement dello specifico messaggio, correlazione dell'errore e un solo tentativo. Ricrea soltanto upstream con override d'ambiente; nel `finally` ripristina i valori iniziali letti dalla configurazione Compose risolta, senza modificare `.env` o il volume. Non interrompere il processo forzatamente durante il ripristino.
+
+[verify_step4.py](../scripts/verify_step4.py) richiede coda vuota, un consumer e timeout HTTP di 2 s, senza richieste concorrenti. Imposta upstream a successo dopo 500 ms e confronta `(prefetch, concorrenza)` pari a `(1,1)`, `(4,1)`, `(4,2)` e `(2,2)`. Ogni batch contiene sei codici, incluso un duplicato, e accumula almeno un secondo di backlog con worker fermo. Verifica 31 span, ogni ramo e ack, sovrapposizione degli handler e attesa locale quando prefetch supera la concorrenza. Ricrea worker e upstream; nel `finally` ripristina i valori della configurazione Compose iniziale. Non modifica `.env` o volume e non va interrotto forzatamente durante il ripristino.
 
 ## Arresto e modifiche al codice
 
@@ -238,7 +248,7 @@ uv run --locked ruff format .
 1. Prima il flusso funzionante, poi l'instrumentazione. Un problema alla volta.
 2. Ogni accesso alla rete usa un client asincrono e un timeout esplicito. Connessioni e client condivisi nascono e si chiudono nel ciclo di vita del servizio.
 3. Gli eventi hanno un contratto validato. I metadati di trasporto (`message_id`, `traceparent`, timestamp di invio) viaggiano nelle proprietà o negli header AMQP.
-4. Un `202` richiede conferma e instradamento della pubblicazione: usare `mandatory` e gestire i messaggi restituiti. Errori, ritorni e timeout impediscono il successo. L'ack del worker segue l'elaborazione riuscita; pubblicazione e consumo si verificano separatamente.
+4. Un `202` richiede conferma e instradamento di ogni elemento: usare `mandatory` e gestire i messaggi restituiti. Fermarsi al primo problema e riportare gli esiti parziali, senza rollback o retry. L'ack del worker segue l'elaborazione riuscita; pubblicazione e consumo si verificano separatamente.
 5. Gli errori della dipendenza non entrano in cache. Fino al passo 6 gli errori applicativi producono scarto senza riconsegna; successivamente retry e DLQ avranno limiti espliciti.
 6. I log includono almeno servizio, evento, esito, `request_id`, `message_id`, `trace_id` e `span_id` quando disponibili.
 7. I test coprono contratti, percorso HTTP → broker → worker, propagazione del contesto e comportamento in caso di errore. Gli esperimenti di osservabilità hanno istruzioni ripetibili.
@@ -257,7 +267,7 @@ Le convenzioni per docstring e commenti e le regole di manutenzione dei document
 | Modifiche ai sorgenti invisibili nei container | Ricostruire l'immagine con `docker compose up --build -d` |
 | `202` senza un risultato consultabile | Cercare `upstream_result` nei log o `lab.upstream.result=ok` nella trace; seguire il `message_id` nei log fino a `message_acked` o `message_rejected` |
 | Reject dopo chiamata HTTP | Cercare `processing_failed`, tipo di errore e stato HTTP; controllare scenario e timeout |
-| `503` con timeout | Cercare gli ID nei log: il broker potrebbe aver ricevuto il messaggio |
+| `503` con `confirmation_timeout` | Verificare lo `status` dell'elemento. Con `failed` il canale era ancora indisponibile. Con `unknown` il broker potrebbe aver ricevuto il messaggio: cercare il `message_id` nei log del worker |
 | Trace assenti | Log del Collector, endpoint completo `/v1/traces`, attesa dei batch e stato di Jaeger |
 | Trace API e worker separate | Header `traceparent` e iniezione mentre è corrente il producer |
 | Trace scomparse dopo restart di Jaeger | Lo storage è in memoria; inviare una nuova richiesta |

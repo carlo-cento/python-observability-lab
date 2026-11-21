@@ -86,9 +86,9 @@ def wait_empty() -> None:
 
 def publish(code: str) -> str:
     """Invia il codice e restituisce il message_id solo con risposta 202."""
-    status, body = request_json(API + "/checks", {"code": code})
+    status, body = request_json(API + "/checks", {"codes": [code]})
     assert status == 202, (status, body)
-    return body["message_id"]
+    return body["items"][0]["message_id"]
 
 
 def was_acked(message_id: str) -> bool:
@@ -163,7 +163,7 @@ def verify_reconnection() -> None:
     before = {service: container_state(service) for service in ("api", "worker")}
     compose("stop", "rabbitmq")
     started = time.monotonic()
-    status, body = request_json(API + "/checks", {"code": "BROKER-OFFLINE"})
+    status, body = request_json(API + "/checks", {"codes": ["BROKER-OFFLINE"]})
     assert status == 503, (status, body)
     assert time.monotonic() - started < 7
     compose("start", "rabbitmq")

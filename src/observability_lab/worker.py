@@ -11,21 +11,24 @@ from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from functools import partial
-from time import time_ns
+from time import monotonic_ns, time_ns
 
 import httpx
 from aio_pika.abc import AbstractIncomingMessage
 from opentelemetry import trace
-from opentelemetry.context import Context
-from opentelemetry.trace import Span, SpanKind, TracerProvider
-from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+from opentelemetry.trace import Span, TracerProvider
 
 from observability_lab.contracts import CheckRequested, CheckResult
 from observability_lab.http_client import open_http_client
 from observability_lab.logging import configure_logging, log_event
 from observability_lab.messaging import TRANSPORT_ERRORS, Broker, open_broker
 from observability_lab.settings import Settings
-from observability_lab.tracing import create_provider, export_traces, record_failure
+from observability_lab.tracing import (
+    create_provider,
+    export_traces,
+    instrument_amqp,
+    record_failure,
+)
 
 logger = logging.getLogger(__name__)
 Handler = Callable[[CheckRequested], Awaitable[None]]
@@ -93,8 +96,8 @@ async def process_check(check: CheckRequested, *, client: httpx.AsyncClient) -> 
 class Worker:
     """Coordina consumo, conferme e arresto del worker.
 
-    Usa un solo messaggio non confermato alla volta. L'handler è
-    sostituibile per verificare gli esiti senza avviare il lavoro reale.
+    Prefetch e semaforo limitano rispettivamente consegne senza settlement
+    e handler attivi. Il client HTTP è condiviso tra le elaborazioni.
 
     Attributes:
         broker: Risorse AMQP condivise per la durata di questo worker.
@@ -116,24 +119,27 @@ class Worker:
         self.consumer_tag: str | None = None
         self.stopping = False
         self.tasks: set[asyncio.Task] = set()
+        self._slots = asyncio.Semaphore(broker.settings.worker_concurrency)
 
     async def start(self) -> None:
-        """Registra il consumer con prefetch uno e conferme manuali.
-
-        RabbitMQ consegna un nuovo messaggio solo dopo che il precedente
-        è stato confermato o rifiutato; ``no_ack=False`` lascia questa
-        decisione a ``handle_message``.
-        """
+        """Registra il consumer con prefetch configurabile e conferme manuali."""
         async with asyncio.timeout(self.broker.settings.connect_timeout):
             await self.broker.channel.set_qos(
-                prefetch_count=1, timeout=self.broker.settings.operation_timeout
+                prefetch_count=self.broker.settings.worker_prefetch,
+                timeout=self.broker.settings.operation_timeout,
             )
             self.consumer_tag = await self.broker.queue.consume(
                 self.handle_message,
                 no_ack=False,
                 timeout=self.broker.settings.operation_timeout,
             )
-        log_event(logger, "worker_started", "success", prefetch=1)
+        log_event(
+            logger,
+            "worker_started",
+            "success",
+            prefetch=self.broker.settings.worker_prefetch,
+            concurrency=self.broker.settings.worker_concurrency,
+        )
 
     async def handle_message(self, message: AbstractIncomingMessage) -> None:
         """Valida ed elabora una consegna, poi ne comunica l'esito al broker.
@@ -147,50 +153,35 @@ class Worker:
             message: Consegna AMQP con body JSON e identificativi di trasporto.
         """
         received_at = time_ns()
+        received_monotonic = monotonic_ns()
         if self.stopping:
             return
         task = asyncio.current_task()
         if task is not None:
             self.tasks.add(task)
-        # Un callback può ereditare contesto dal task che ha creato il consumer.
-        # Si parte da Context() affinché un header assente generi una nuova trace.
-        context = TraceContextTextMapPropagator().extract(
+        span = trace.get_current_span()
+        span.set_attributes(
             {
-                key: value
-                for key, value in message.headers.items()
-                if isinstance(value, str)
-            },
-            context=Context(),
+                "lab.request_id": message.correlation_id or "",
+                "lab.redelivered": message.redelivered,
+            }
         )
         try:
-            with self.broker.tracer.start_as_current_span(
-                f"consume {self.broker.settings.queue_name}",
-                context=context,
-                kind=SpanKind.CONSUMER,
-                start_time=received_at,
-                attributes={
-                    "messaging.system": "rabbitmq",
-                    "messaging.destination.name": self.broker.settings.queue_name,
-                    "messaging.operation.type": "process",
-                    "messaging.message.id": message.message_id or "",
-                    "lab.request_id": message.correlation_id or "",
-                    "lab.redelivered": message.redelivered,
-                },
-                record_exception=False,
-                set_status_on_exception=False,
-            ) as span:
-                try:
-                    await self._process_delivery(message, span, received_at)
-                except asyncio.CancelledError as exc:
-                    span.add_event("processing_cancelled")
-                    record_failure(span, exc)
-                    raise
+            await self._process_delivery(message, span, received_at, received_monotonic)
+        except asyncio.CancelledError as exc:
+            span.add_event("processing_cancelled")
+            record_failure(span, exc)
+            raise
         finally:
             if task is not None:
                 self.tasks.discard(task)
 
     async def _process_delivery(
-        self, message: AbstractIncomingMessage, span: Span, received_at: int
+        self,
+        message: AbstractIncomingMessage,
+        span: Span,
+        received_at: int,
+        received_monotonic: int,
     ) -> None:
         """Esegue il flusso applicativo mentre lo span di consumo è corrente.
 
@@ -198,6 +189,7 @@ class Worker:
             message: Consegna su cui inviare ack oppure reject.
             span: Consumo aperto fino al completamento della conferma.
             received_at: Istante del callback, prima della validazione.
+            received_monotonic: Orologio locale per misurare l'attesa dello slot.
         """
         timing = delivery_timing(message.headers.get("sent_at"), received_at)
         span.set_attributes({f"lab.{key}": value for key, value in timing.items()})
@@ -211,24 +203,26 @@ class Worker:
         log_event(logger, "message_received", "success", **fields)
         try:
             try:
-                check = CheckRequested.model_validate_json(message.body)
-                fields["code"] = check.code
-                started_at = time_ns()
-                span.add_event("processing_started", timestamp=started_at)
-                span.set_attribute(
-                    "lab.worker_wait_ms", (started_at - received_at) / 1e6
-                )
-                try:
-                    with self.broker.tracer.start_as_current_span(
-                        "process_check"
-                    ) as processing_span:
-                        try:
-                            await self.handler(check)
-                        except asyncio.CancelledError as exc:
-                            record_failure(processing_span, exc)
-                            raise
-                finally:
-                    span.add_event("processing_finished")
+                async with self._slots:
+                    check = CheckRequested.model_validate_json(message.body)
+                    fields["code"] = check.code
+                    started_at = time_ns()
+                    span.add_event("processing_started", timestamp=started_at)
+                    span.set_attribute(
+                        "lab.worker_wait_ms",
+                        (monotonic_ns() - received_monotonic) / 1e6,
+                    )
+                    try:
+                        with self.broker.tracer.start_as_current_span(
+                            "process_check"
+                        ) as processing_span:
+                            try:
+                                await self.handler(check)
+                            except asyncio.CancelledError as exc:
+                                record_failure(processing_span, exc)
+                                raise
+                    finally:
+                        span.add_event("processing_finished")
             except Exception as exc:
                 record_failure(span, exc)
                 error_fields = {"error_type": type(exc).__name__}
@@ -327,6 +321,7 @@ async def run_worker(
         async with AsyncExitStack() as stack:
             if tracer_provider is None:
                 await stack.enter_async_context(export_traces(provider, settings))
+            stack.enter_context(instrument_amqp(provider))
             client = await stack.enter_async_context(
                 open_http_client(settings, tracer_provider=provider)
             )

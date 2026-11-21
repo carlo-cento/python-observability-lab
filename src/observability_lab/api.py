@@ -1,4 +1,4 @@
-"""Espone l'API HTTP per richiedere la consultazione di un codice.
+"""Espone l'API HTTP per richiedere un batch di consultazioni.
 
 La risposta 202 segue la conferma e l'instradamento AMQP e non attende
 l'elaborazione del worker, che può iniziare prima della risposta HTTP.
@@ -16,11 +16,22 @@ from opentelemetry import trace
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from opentelemetry.trace import TracerProvider
 
-from observability_lab.contracts import CheckAccepted, CheckRequested
+from observability_lab.contracts import (
+    CheckPublication,
+    CheckRequested,
+    ChecksAccepted,
+    ChecksFailed,
+    ChecksRequested,
+)
 from observability_lab.logging import configure_logging, log_event
 from observability_lab.messaging import Broker, PublicationFailed, open_broker
 from observability_lab.settings import Settings
-from observability_lab.tracing import create_provider, export_traces
+from observability_lab.tracing import (
+    create_provider,
+    export_traces,
+    instrument_amqp,
+    record_failure,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +73,7 @@ def create_app(
         async with AsyncExitStack() as stack:
             if tracer_provider is None:
                 await stack.enter_async_context(export_traces(provider, settings))
+            stack.enter_context(instrument_amqp(provider))
             broker = await stack.enter_async_context(
                 open_broker(settings, "api", tracer=tracer)
             )
@@ -70,48 +82,65 @@ def create_app(
 
     application = FastAPI(title="Observability Lab", lifespan=lifespan)
 
-    @application.post("/checks", status_code=202, response_model=CheckAccepted)
-    async def request_check(check: CheckRequested) -> CheckAccepted | JSONResponse:
-        """Pubblica il codice validato e restituisce l'esito HTTP.
+    @application.post(
+        "/checks",
+        status_code=202,
+        response_model=ChecksAccepted,
+        response_model_exclude_none=True,
+        responses={503: {"model": ChecksFailed}},
+    )
+    async def request_check(checks: ChecksRequested) -> ChecksAccepted | JSONResponse:
+        """Pubblica in ordine fino al primo errore, senza rollback o retry.
 
-        Una richiesta potrà produrre più messaggi: condividono il request ID,
-        ma ciascuno ha un message ID proprio. Il 202 conferma la pubblicazione,
-        non l'elaborazione del worker.
+        Il 202 richiede conferma e instradamento di ogni messaggio. Un 503
+        conserva gli esiti parziali: ripetere la richiesta può duplicare lavoro.
 
         Args:
-            check: Codice già validato da inviare a RabbitMQ.
+            checks: Batch interamente validato, con ordine e duplicati preservati.
 
         Returns:
-            Identificativi con stato 202 se il broker conferma e instrada;
-            risposta 503 con la causa se la pubblicazione non è confermata.
+            Esiti con stato 202 se tutti confermati, altrimenti riepilogo con 503.
         """
-        request_id, message_id = uuid4(), uuid4()
-        fields = {
-            "request_id": str(request_id),
-            "message_id": str(message_id),
-            "code": check.code,
-        }
+        request_id = uuid4()
+        items = [
+            CheckPublication(code=code, message_id=uuid4()) for code in checks.codes
+        ]
         span = trace.get_current_span()
         span.set_attributes(
-            {"lab.request_id": str(request_id), "messaging.message.id": str(message_id)}
+            {"lab.request_id": str(request_id), "lab.batch_size": len(items)}
         )
-        try:
-            # State restituisce Any; il lifespan vi ha salvato un Broker.
-            broker = cast(Broker, application.state.broker)
-            await broker.publish(check, str(request_id), str(message_id))
-        except PublicationFailed as exc:
-            log_event(logger, "publish_failed", "failure", reason=exc.reason, **fields)
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "detail": "Pubblicazione non confermata",
-                    "reason": exc.reason,
-                    "request_id": str(request_id),
-                    "message_id": str(message_id),
-                },
-            )
-        log_event(logger, "message_published", "success", **fields)
-        return CheckAccepted(request_id=request_id, message_id=message_id)
+        broker = cast(Broker, application.state.broker)
+        for item in items:
+            fields = {
+                "request_id": str(request_id),
+                "message_id": str(item.message_id),
+                "code": item.code,
+            }
+            try:
+                await broker.publish(
+                    CheckRequested(code=item.code),
+                    str(request_id),
+                    str(item.message_id),
+                )
+            except PublicationFailed as exc:
+                item.status, item.reason = exc.outcome, exc.reason
+                record_failure(span, exc)
+                log_event(
+                    logger,
+                    "publish_failed",
+                    "failure",
+                    reason=exc.reason,
+                    publication_status=exc.outcome,
+                    **fields,
+                )
+                result = ChecksFailed(request_id=request_id, items=items)
+                return JSONResponse(
+                    status_code=503,
+                    content=result.model_dump(mode="json", exclude_none=True),
+                )
+            item.status = "published"
+            log_event(logger, "message_published", "success", **fields)
+        return ChecksAccepted(request_id=request_id, items=items)
 
     FastAPIInstrumentor.instrument_app(
         application, tracer_provider=provider, exclude_spans=["send", "receive"]

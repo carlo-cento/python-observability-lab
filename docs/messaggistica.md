@@ -7,12 +7,25 @@
 L'endpoint applicativo è `POST /checks`, con un body come questo:
 
 ```json
-{"code":"ABC123"}
+{"codes":["ABC123","XYZ789","ABC123"]}
 ```
 
-`CheckRequested` richiede una stringa non vuota dopo la rimozione degli spazi esterni. Non impone un formato di dominio e non converte il codice in maiuscolo. Codice mancante, vuoto, di tipo diverso, array e campi aggiuntivi producono `422`, prima di qualsiasi pubblicazione.
+`ChecksRequested` richiede da **1 a 20 codici**. Ogni codice deve essere una stringa non vuota dopo il trim degli spazi esterni; non viene convertito in maiuscolo. Lista mancante, vuota o troppo lunga, elementi invalidi, il vecchio body `{"code":"ABC123"}` e campi aggiuntivi producono `422`, prima di qualsiasi pubblicazione. L'intero batch viene validato insieme.
 
-Una richiesta valida genera due UUID: `request_id` identifica la richiesta HTTP; `message_id` identifica il singolo messaggio. La risposta `202` li restituisce entrambi. Questa distinzione prepara il passo futuro in cui una richiesta potrà generare più messaggi.
+Una richiesta valida genera un `request_id` condiviso e un `message_id` per ogni posizione, prima di iniziare i publish. Ordine e duplicati sono preservati: i due `ABC123` dell'esempio generano lavori distinti. Un solo codice si invia come `{"codes":["ABC123"]}`.
+
+Le risposte contengono `request_id` e `items`, nell'ordine dell'input. Ogni elemento espone `code`, `message_id` e `status`; soltanto un fallimento o un esito incerto aggiungono `reason`. Per esempio:
+
+```json
+{
+  "request_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "items": [
+    {"code":"ABC123","message_id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","status":"published"}
+  ]
+}
+```
+
+Gli esiti sono quelli della **pubblicazione**, non dell'elaborazione. L'API pubblica sequenzialmente all'interno di ciascuna richiesta; richieste diverse possono intercalarsi e il worker può completare i lavori in un altro ordine.
 
 ## Topologia e contenuto AMQP
 
@@ -37,11 +50,11 @@ Si pubblica sull'exchange; il binding determina l'instradamento alla coda; il wo
 | `delivery_mode` | Persistente |
 | `type` | `check.requested` |
 
-Il contratto applicativo e i metadati di trasporto rimangono separati. `traceparent` viene scritto dal propagatore OpenTelemetry mentre è corrente lo span producer; il suo span ID diventa il parent remoto del consumer. Gli ID applicativi restano invariati.
+Il body del singolo messaggio resta `CheckRequested`, con un solo `code`: il batch esiste al confine HTTP. Il contratto applicativo e i metadati di trasporto rimangono separati. L'instrumentazione ufficiale di `aio-pika` scrive `traceparent` mentre è corrente il producer ed estrae il suo contesto nel consumer. Gli altri header, incluso `sent_at`, sono preservati.
 
 ## Che cosa garantisce il 202
 
-Il publisher usa `publisher_confirms=True`, `mandatory=True` e `on_return_raises=True`. L'API risponde `202` dopo un confirm positivo e in assenza di ritorno del messaggio per mancato instradamento.
+Il publisher usa `publisher_confirms=True`, `mandatory=True` e `on_return_raises=True`. L'API risponde `202` soltanto dopo un confirm positivo e in assenza di ritorno per **tutti** gli elementi del batch; ogni `item` ha allora `status=published`.
 
 Il **publisher confirm** è il riscontro del broker alla pubblicazione. Il **consumer ack** è il riscontro inviato dal worker dopo l'elaborazione. Sono momenti distinti: un `202` permette di considerare accettata e instradata la pubblicazione, mentre l'elaborazione può essere ancora in attesa.
 
@@ -49,7 +62,16 @@ Il **publisher confirm** è il riscontro del broker alla pubblicazione. Il **con
 
 ## Pubblicazione fallita o incerta
 
-Se non può accertare il successo, l'API risponde `503` con `detail`, `reason`, `request_id` e `message_id`.
+Al primo problema l'API si ferma e risponde `503` con `detail`, `request_id` e tutti gli `items`. Le pubblicazioni precedenti non vengono annullate.
+
+| `status` | Significato |
+|---|---|
+| `published` | Confirm positivo e instradamento accertato |
+| `failed` | Fallimento certo, incluso un errore prima di chiamare publish |
+| `unknown` | Publish tentato, ma accettazione e instradamento non accertabili |
+| `not_attempted` | Posizione successiva al primo problema, senza tentativo di pubblicazione |
+
+Gli ID degli elementi non tentati sono già assegnati ma non identificano messaggi inviati. L'elemento fallito o incerto include una delle cause seguenti:
 
 | `reason` | Significato |
 |---|---|
@@ -59,22 +81,28 @@ Se non può accertare il successo, l'API risponde `503` con `detail`, `reason`, 
 | `connection_lost` | Errore di trasporto o connessione |
 | `missing_confirmation` | Risultato diverso dal confirm positivo atteso |
 
-Dopo un timeout il broker potrebbe aver già ricevuto il messaggio. Il publisher non ripubblica automaticamente; ripetere la richiesta HTTP genera nuovi identificativi e può duplicare il lavoro. Cercare gli ID nei log aiuta a ricostruire l'esito osservato.
+Ritorni e conferme negative producono `failed`. Timeout o perdita della connessione prima di chiamare publish sono anch'essi `failed`; dopo l'avvio della chiamata producono `unknown`. Una conferma mancante è `unknown`.
+
+Il budget operativo vale per ogni pubblicazione e comprende l'attesa del canale; non c'è una scadenza totale aggiuntiva del batch. Non ci sono transazioni, rollback o retry automatici. Dopo un timeout il broker potrebbe aver già ricevuto il messaggio; anche il timeout del client HTTP non garantisce che l'API abbia smesso di lavorare. Una cancellazione effettiva viene propagata e impedisce ulteriori publish.
+
+Ripetere la richiesta genera nuovi identificativi e può duplicare sia i lavori confermati sia quelli incerti. Cercare gli ID nei log aiuta a ricostruire l'esito; non costituisce idempotenza.
 
 ## Elaborazione e ack manuale
 
-Il worker usa `prefetch_count=1` e `no_ack=False`: per questo consumer c'è al massimo una consegna non confermata alla volta. Il prefetch limita le consegne in volo; nei passi futuri andrà distinto dal limite delle elaborazioni concorrenti.
+Il worker usa `no_ack=False` e due limiti distinti: **prefetch 4** limita le consegne senza settlement; **concorrenza 2**, tramite un semaforo, limita validazione e handler attivi. I limiti sono configurabili e indipendenti: con prefetch 1 e concorrenza 3 si può elaborare al massimo un messaggio alla volta. Prefetch zero non è ammesso.
 
 Il callback segue questa sequenza:
 
-1. Registra l'istante di ricezione, estrae il contesto AMQP e apre lo span consumer; emette `message_received`, con identificativi e flag `redelivered`.
-2. Valida il body con `CheckRequested`, registra l'inizio elaborazione e chiama `process_check` dentro uno span interno; l'handler consulta upstream e valida la risposta.
+1. L'instrumentazione apre il consumer con il contesto estratto. Il callback registra subito la ricezione ed emette `message_received`, con identificativi e flag `redelivered`.
+2. Attende uno slot, valida il body con `CheckRequested`, registra l'inizio elaborazione e chiama `process_check` dentro uno span interno; l'handler consulta upstream e valida la risposta. Rilascia lo slot prima del settlement, così un ack lento non occupa uno slot dell'handler.
 3. In caso di successo registra `message_processed`, invia l'ack e registra `message_acked`.
 4. In caso di input invalido o errore dell'handler registra `processing_failed`, invia `reject(requeue=False)` e registra `message_rejected`.
 
 `upstream_result` registra il risultato con codice e contesto di tracing; gli eventi del callback riportano anche `request_id` e `message_id`. `message_acked` indica che l'invio dell'ack è riuscito; se ack o reject falliscono durante il trasporto, il worker registra `settlement_uncertain` e non riusa il delivery tag su un nuovo canale.
 
-Lo span consumer rimane aperto fino al settlement. Gli errori di validazione, handler e settlement vengono registrati anche quando il codice li intercetta; la cancellazione chiude gli span di elaborazione e consumo con esito di errore e lascia la consegna senza ack/reject. Il contesto precedente viene ripristinato all'uscita dal callback.
+Lo span consumer rimane aperto fino al settlement. Gli errori di validazione, handler e settlement vengono registrati anche quando il codice li intercetta. Una cancellazione durante l'attesa dello slot o l'handler lascia la consegna senza ack/reject e marca il consumer come errore; se l'handler era iniziato, marca anche il suo span. Il contesto precedente viene ripristinato all'uscita.
+
+Allo stop non vengono accettati nuovi callback; quelli già ricevuti, inclusi quelli in attesa dello slot, vengono drenati entro il timeout. Le attività residue vengono cancellate, liberando gli slot. La chiusura della connessione permette la riconsegna dei messaggi rimasti senza settlement.
 
 Producer e consumer identificano RabbitMQ con l'attributo standard `messaging.system=rabbitmq`, utilizzabile per filtrare gli span AMQP.
 
@@ -92,7 +120,9 @@ Un timeout di lettura significa che il client ha smesso di attendere. Upstream p
 
 ## Leggere i tempi
 
-Il consumer riporta `lab.sent_at`, `lab.received_at` e `lab.delivery_latency_ms`. Gli eventi `processing_started` e `processing_finished` delimitano l'elaborazione; `lab.worker_wait_ms` misura ricezione → inizio handler e comprende oggi la validazione. Con prefetch uno e senza attesa per slot aggiuntivi questa fase è normalmente breve.
+Il consumer riporta `lab.sent_at`, `lab.received_at` e `lab.delivery_latency_ms`. Gli eventi `message_received`, `processing_started` e `processing_finished` separano ricezione, attesa ed elaborazione. `lab.worker_wait_ms` misura con un orologio monotono ricezione → inizio handler, includendo attesa dello slot e validazione. Gli istanti degli eventi restano UTC.
+
+Con prefetch maggiore della concorrenza una parte dell'attesa passa dal broker al worker. Con prefetch basso rimane soprattutto prima della ricezione. La durata dell'handler include l'attesa HTTP e non va sommata agli span delle sue dipendenze.
 
 Invio → ricezione comprende rete e attesa nel broker: **non misura isolatamente il tempo in coda**. Il confronto richiede orologi allineati; una latenza negativa viene mantenuta per rendere visibile un possibile disallineamento. `sent_at` assente, non testuale, invalido o senza fuso orario fa omettere la stima, senza impedire elaborazione e ack.
 

@@ -10,8 +10,9 @@ Questo è il riferimento operativo per avanzamento, prossimo incremento e decisi
 | 1 — Messaggio | API, RabbitMQ e worker in Compose; un codice per richiesta; pubblicazione confermata e instradata, ack manuali, persistenza, riconnessione e arresto controllato |
 | 2 — Trace tra processi | SDK OpenTelemetry, Collector e Jaeger in memoria; HTTP instrumentato con FastAPI, span e propagazione AMQP manuali, tempi di consegna e log correlati |
 | 3 — Dipendenza HTTP | Upstream con latenza ed errori configurabili; client HTTP condiviso, timeout, risultato validato e trace a sei span; reject senza retry sui fallimenti |
+| 4 — Più lavori insieme | Batch da 1 a 20 codici, esiti parziali/certi/incerti, prefetch distinto dal semaforo degli handler e instrumentazione automatica aio-pika senza duplicazioni |
 
-`process_check` consulta upstream e valida il risultato dimostrativo prima dell'ack. Una trace collega API, pubblicazione, consumo, handler e chiamata HTTP; i log JSON su stdout riportano gli ID applicativi e quelli del contesto di tracing valido quando disponibili. Non sono ancora configurati batch, Redis, retry applicativi, DLQ, Elasticsearch o Grafana.
+`process_check` consulta upstream e valida il risultato prima dell'ack. Una richiesta batch produce rami distinti nella stessa trace; i log JSON su stdout riportano gli ID applicativi e di tracing quando disponibili. Prefetch 4 e concorrenza 2 separano consegne senza settlement e handler attivi. Non sono ancora configurati Redis, retry applicativi, DLQ, Elasticsearch o Grafana.
 
 ## CI di base prima del passo 2
 
@@ -21,7 +22,7 @@ Il workflow è configurato per push a `main`, pull request e avvio manuale. L'8 
 
 ## Passo 2 completato
 
-Realizzata la **trace unica tra HTTP, pubblicazione AMQP, consumo e handler**. Il tratto HTTP usa l'instrumentazione ufficiale FastAPI, senza gli span ASGI `send` e `receive`; AMQP usa span manuali e propagatore W3C. Il consumer eredita il producer remoto e ripristina il contesto all'uscita, anche su errore o cancellazione.
+Al completamento del passo 2 è stata realizzata la **trace unica tra HTTP, pubblicazione AMQP, consumo e handler**. Il tratto HTTP usa l'instrumentazione ufficiale FastAPI, senza gli span ASGI `send` e `receive`; AMQP usava span manuali e propagatore W3C, sostituiti al passo 4. Il consumer eredita il producer remoto e ripristina il contesto all'uscita, anche su errore o cancellazione.
 
 Versioni risolte e installate: OpenTelemetry API/SDK/exporter HTTP `1.45.1`, instrumentazione FastAPI e convenzioni `0.66b1`. Collector core `0.165.0` e Jaeger `2.23.0` sono fissati anche tramite digest. Configurazione e timeout sono in [sviluppo locale](sviluppo.md#configurazione).
 
@@ -29,32 +30,41 @@ Provider distinti `api` e `worker`, campionamento completo, batch in background 
 
 Invio, ricezione, inizio e fine elaborazione sono osservabili nelle trace. La stima invio → ricezione comprende trasporto e attesa nel broker; timestamp invalidi fanno omettere la stima senza scartare il messaggio. Gli [esperimenti](../docs/esperimenti.md#leggere-la-trace-unica) spiegano tempi, controllo negativo e guasto del Collector.
 
-Conservate le garanzie del passo 1 e il contratto HTTP. L'instrumentazione automatica di `aio-pika` rimane disattivata fino alle verifiche del passo 4; il trasporto centralizzato dei log resta al passo 7.
+Conservate le garanzie del passo 1 e, allora, il contratto HTTP singolo. L'instrumentazione automatica di `aio-pika` è stata rinviata fino alle verifiche del passo 4; il trasporto centralizzato dei log resta al passo 7.
 
 ## Passo 3 completato
 
 Upstream espone `GET /lookup?code=ABC123`, con risultato `{"code":"ABC123","result":"ok"}` oppure errore simulato `503`. Ritardo e stato HTTP sono configurati all'avvio tramite ambiente; `/health` resta immediato, senza simulazioni né span. Default: successo dopo 500 ms e timeout delle fasi HTTP di 2 s.
 
-Il worker condivide un `httpx.AsyncClient` per tutta la sua vita e lo chiude dopo il drenaggio. `httpx 0.28.1` è runtime; l'instrumentazione HTTPX `0.66b1` usa il provider del worker e un trasporto dedicato. I sei span della trace attraversano tre servizi senza modificare il provider globale. Il contratto HTTP/AMQP dell'API resta invariato, con un solo codice per richiesta e prefetch uno.
+Il worker condivide un `httpx.AsyncClient` per tutta la sua vita e lo chiude dopo il drenaggio. `httpx 0.28.1` è runtime; l'instrumentazione HTTPX `0.66b1` usa il provider del worker e un trasporto dedicato. I sei span della trace attraversano tre servizi senza modificare il provider globale. Al termine del passo 3 il contratto era ancora singolo, con prefetch uno; il passo 4 estende HTTP mantenendo invariato il messaggio AMQP.
 
 Errori HTTP, di rete, timeout e risultati invalidi producono log e span di errore, poi `reject(requeue=False)`, senza retry. Una cancellazione lascia invece la consegna senza settlement. Upstream può completare con successo dopo il timeout osservato dal worker. Configurazione e prove sono in [sviluppo locale](sviluppo.md#scenario-http-di-upstream) e negli [esperimenti](../docs/esperimenti.md#forzare-errore-http-e-timeout).
 
-## Prossimo incremento: passo 4
+## Passo 4 completato
 
-Obiettivo: accettare più codici per richiesta e osservare più lavori insieme.
+`POST /checks` accetta soltanto `{"codes":["A","B","A"]}`, da 1 a 20 posizioni validate prima di pubblicare. Mantiene ordine e duplicati, con request ID condiviso e message ID distinti assegnati in anticipo. Il 202 richiede tutte le pubblicazioni confermate e instradate; al primo problema il 503 riporta successi, fallimento o incertezza e posizioni non tentate. Non annulla né riprova i messaggi: ripetere una richiesta può duplicare lavoro.
 
-1. Definire il contratto batch e la risposta in caso di pubblicazioni parziali o incerte, chiarendo i duplicati alla ripetizione della richiesta.
-2. Pubblicare un messaggio per codice, con `request_id` condiviso e `message_id` distinto.
-3. Distinguere prefetch e limite delle elaborazioni concorrenti, rendendo leggibile l'attesa prima dell'handler.
-4. Passare all'instrumentazione automatica di `aio-pika`, rimuovendo span e propagazione AMQP manuali dopo il confronto delle trace e senza duplicazioni.
+Il worker configura prefetch e semaforo indipendenti, con default 4 e 2. Registra la ricezione prima dell'attesa dello slot e misura l'attesa locale con orologio monotono; rilascia lo slot prima del settlement. Lo shutdown drena anche i callback in attesa e cancella i residui senza confermare le consegne interrotte.
 
-Cache, retry, DLQ e dashboard restano nei rispettivi passi della [roadmap](progetto.md#piano-di-realizzazione).
+L'instrumentazione aio-pika `0.66b1` sostituisce span e propagazione AMQP manuali. Il consumer automatico è arricchito con tempi ed errori; il provider globale resta invariato. N messaggi riusciti producono 1 + 5N span. I wrapper sono globali al processo e vivono nel ciclo di vita del servizio; i test con provider distinti separano pubblicazione e consumo. Un adattatore del propagatore tollera header non testuali e ripristina la configurazione all'uscita.
+
+Il [collaudo del passo 4](sviluppo.md#collaudo-dei-servizi-in-container) confronta quattro configurazioni su un batch di sei messaggi. La [guida](../docs/esperimenti.md#confrontare-prefetch-e-concorrenza) spiega attese, sovrapposizione e modifica temporanea bloccante. Esiti effettivi e limiti sono nel registro sotto.
+
+## Prossimo incremento: passo 5
+
+Obiettivo: aggiungere la cache Redis prima della consultazione upstream.
+
+1. Definire chiavi per codice e TTL motivati dall'esercizio.
+2. Gestire un client Redis asincrono condiviso nel ciclo di vita del worker, con timeout espliciti.
+3. Leggere prima dell'HTTP e memorizzare soltanto risultati riusciti, rendendo hit/miss visibili nella trace.
+4. Verificare chiamata evitata prima della scadenza e nuova chiamata dopo il TTL.
+
+Retry, DLQ e dashboard restano nei rispettivi passi della [roadmap](progetto.md#piano-di-realizzazione).
 
 ## Decisioni da prendere quando serviranno
 
 | Quando | Decisione |
 |---|---|
-| Prima del passo 4 | Risposta in caso di pubblicazione parziale del batch, esiti incerti dopo timeout e duplicati alla ripetizione della richiesta |
 | Passo 5 | Forma delle chiavi e TTL della cache, motivati dall'esercizio |
 | Passo 6 | Errori da riprovare, numero di tentativi e attese; idempotenza su `message_id` come esercizio facoltativo |
 | Passo 7 | Trasporto dei log: provare OTLP diretto e verificare i campi strutturati; valutare raccolta del JSON se serve |
@@ -224,3 +234,62 @@ Rieseguiti e superati `uv sync --locked --offline`, **90 test unitari e 9 test d
 La sincronizzazione richiede esecuzione fuori sandbox per evitare l'errore interno macOS già documentato. Dopo la sincronizzazione, i controlli usano `uv run --locked --no-sync --offline`; test di integrazione e build sono eseguiti fuori sandbox. Usata una cache uv temporanea esterna al repository e disattivata la cache pytest.
 
 I sei servizi risultavano avviati, con RabbitMQ e upstream healthy. Non ripetuti build Docker, collaudi completi dei container o verifiche su GitHub Actions: per queste prove restano gli esiti e i limiti delle voci precedenti.
+
+### 15 novembre 2026 — installazione e avvio su Windows
+
+Sincronizzato l'ambiente con `uv sync --locked`, includendo il gruppo `dev`: confermate **55 distribuzioni installate**, senza modificare il lockfile. Installata l'instrumentazione HTTPX mancante nell'ambiente precedente. `uv pip check` conferma la compatibilità delle dipendenze sia nella `.venv` locale sia nell'immagine applicativa, che contiene 46 distribuzioni runtime. Ambiente locale: Python `3.13.17`, gestito da `uv` nel profilo utente, e `uv 0.13.7`; Python nei container `3.13.16`.
+
+Avviato Docker Desktop, validata la configurazione Compose e ricostruita l'immagine del passo 3. Eseguito `docker compose up --build -d --wait --wait-timeout 120`, conservando il volume RabbitMQ e usando i default senza creare `.env`.
+
+Superati **90 test unitari e 9 test di integrazione con RabbitMQ reale**. Una richiesta di prova ha ricevuto `202`, raggiunto l'ack dello specifico messaggio e prodotto una trace unica di sei span in Jaeger; verificate le relazioni tra span, i servizi e i log correlati tramite le funzioni di collaudo esistenti.
+
+Alla verifica finale i sei servizi erano avviati, con RabbitMQ e upstream healthy. API `/docs`, upstream `/health`, console RabbitMQ e UI Jaeger rispondevano **HTTP 200**. La coda `lab.checks.worker` aveva zero messaggi pronti, zero senza ack e un consumer. Servizi lasciati avviati.
+
+Usata una cache uv temporanea esterna al repository e disattivata la cache pytest. Download delle dipendenze, avvio e accesso a Docker e verifiche sulle porte locali hanno richiesto esecuzione fuori sandbox. Non ripetuti i collaudi completi `verify_step1.py`, `verify_step2.py` e `verify_step3.py`, i controlli di qualità, la build del pacchetto o le verifiche GitHub Actions: per queste prove restano gli esiti precedenti.
+
+### 15 novembre 2026 — verifica di allineamento della documentazione
+
+Confrontati README, roadmap, istruzioni di sviluppo e guida con sorgenti, test, manifest e lockfile, Compose, Dockerfile, configurazione del Collector e workflow CI. Confermati i passi 0–3 completati e il passo 4 come prossimo incremento: contratto batch ed esiti parziali o incerti, un messaggio per codice, prefetch distinto dalla concorrenza e successivo passaggio all'instrumentazione automatica AMQP. Aggiornata la sintesi del README con le date delle verifiche già registrate, preservando la voce sull'avvio Windows.
+
+Eseguiti `uv sync --locked` e la raccolta pytest con `--collect-only`, che conferma **90 test unitari e 9 test di integrazione**, senza eseguirli. Verificati i **155 collegamenti locali**, inclusi **62 riferimenti ad ancore**, nei 10 file Markdown versionati: nessun riferimento mancante. Superato il controllo del diff.
+
+Modificati soltanto documenti. Non rieseguiti test applicativi, controlli di qualità Python, build, collaudi dei container o verifiche GitHub Actions: per queste prove restano gli esiti e i limiti delle voci precedenti.
+
+### 15 novembre 2026 — implementazione e collaudo del passo 4
+
+Implementati batch HTTP, arresto al primo problema con riepilogo degli esiti, limiti indipendenti di prefetch e concorrenza e instrumentazione automatica AMQP. Aggiunta soltanto `opentelemetry-instrumentation-aio-pika==0.66b1`, senza aggiornare le altre dipendenze fissate; aggiornato il lockfile con `uv 0.13.7` e sincronizzato l'ambiente con `uv sync --locked`. Conservate le modifiche locali precedenti al README e alle due voci Windows/documentazione del 15 novembre.
+
+Superati:
+
+- **124 test unitari e 12 test di integrazione con RabbitMQ reale**. Coperti validazione batch, duplicati, conferme sequenziali, esiti parziali/certi/incerti, cancellazione, limiti degli handler, rilascio dello slot prima del settlement e drenaggio dei callback in attesa. Un test sposta indietro l'orologio UTC e conferma l'attesa misurata con orologio monotono.
+- Trace batch in memoria a tre provider e 31 span attraverso RabbitMQ reale, con un producer per posizione e parent remoto corretto per ogni consumer. Verificati anche header assenti/non testuali, isolamento fra callback, errori, cancellazione e ripristino dei wrapper e del propagatore dopo un avvio fallito.
+- Ruff, controllo della formattazione e pydocstyle Google su sorgenti, test e script; build di wheel e archivio sorgente, validazione Compose e build Docker con dipendenze runtime dal lockfile. Verificati **161 collegamenti locali**, incluse **66 ancore**, nei 10 file Markdown versionati; superato il controllo del diff.
+- Tutte le regressioni di `verify_step1.py`: pubblicazione fino all'ack, persistenza dopo riavvio e ricreazione del broker con lo stesso volume, 503 entro il timeout, riconnessione degli stessi processi e shutdown regolare.
+- `verify_step2.py`: catena a sei span per una richiesta singola, backlog di circa **6,9 s**, log correlati, pubblicazione e ack con Collector spento, uscita dei servizi con codice zero e ripristino della trace completa.
+- `verify_step3.py`: successo a 500 ms, errore 503, timeout con ritardo di 3500 ms e recupero, con una sola chiamata e il settlement atteso per ogni messaggio.
+- `verify_step4.py`: batch di sei messaggi incluso un duplicato, 31 span senza duplicazioni, ogni ramo e ack corretto e coda vuota finale. Esiti osservati:
+
+| Prefetch | Concorrenza | Handler sovrapposti | Attesa worker massima osservata |
+|---|---|---|---|
+| 1 | 1 | 1 | meno di 1 ms |
+| 4 | 1 | 1 | circa 1515 ms |
+| 4 | 2 | 2 | circa 507 ms |
+| 2 | 2 | 2 | meno di 1 ms |
+
+Il controllo negativo nei container con `OTEL_PROPAGATORS=none` nella sola API ha prodotto due trace separate. Ripristinata la configurazione iniziale e verificata nuovamente la trace unita. La prima verifica positiva era partita prima che l'API ricreata fosse pronta; è riuscita attendendo l'endpoint. Anche il conteggio dei consumer nella console RabbitMQ ha richiesto l'attesa dell'aggiornamento delle statistiche dopo la ricreazione finale.
+
+Ricostruita infine l'immagine con i file finali e verificata una nuova richiesta fino all'ack e alla trace completa. I sei servizi sono lasciati avviati, RabbitMQ e upstream healthy, coda vuota e un consumer. Confermati nei container prefetch **4**, concorrenza **2**, upstream **200 dopo 500 ms**. Conservati volume e configurazioni locali, senza creare `.env`.
+
+Ambiente: Python locale `3.13.17`, `uv 0.13.7`; immagini con Python `3.13.16` e `uv 0.8.23`. Download delle dipendenze, Docker e accessi alle porte locali hanno richiesto esecuzione fuori sandbox. La build del pacchetto è riuscita con `uv build --offline`, usando il backend in cache dopo il blocco della rete nel tentativo ordinario.
+
+Non verificata una nuova esecuzione GitHub Actions. La modifica temporanea con `time.sleep` è documentata ma non è stata eseguita; non è presente nella configurazione o nel codice finale. Il prossimo incremento è la cache Redis del passo 5.
+
+### 21 novembre 2026 — revisione prima del commit del passo 4
+
+Confrontati contratto HTTP, pubblicazione AMQP, limiti del worker e trace con la guida e le procedure operative. Precisate la lettura degli esiti durante la riconnessione, la verifica dell'elaborazione nella trace e gli effetti del blocco dell'event loop.
+
+Superati su Windows, con Python `3.13.17` e `uv 0.13.7`: `uv sync --locked --offline`, **124 test unitari**, **12 test di integrazione con RabbitMQ reale**, Ruff, formattazione e pydocstyle Google. Superati anche la build di wheel e archivio sorgente, la validazione Compose e il controllo di **161 collegamenti locali**, incluse **66 ancore**, nei 10 file Markdown.
+
+Build Docker e collaudo `verify_step4.py` riusciti in un progetto Compose temporaneo con porte e volume dedicati. In ciascuno dei quattro scenari sono stati verificati sei ack e 31 span nella stessa trace. Con prefetch maggiore della concorrenza, l'attesa massima nel worker è stata di circa **1514 ms** per `(4,1)` e **509 ms** per `(4,2)`.
+
+Per i collaudi completi dei passi 1–3 e il controllo negativo nei container restano gli esiti del 15 novembre. La verifica del 21 novembre è locale.

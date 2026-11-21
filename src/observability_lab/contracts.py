@@ -7,11 +7,15 @@ messaggio; gli identificativi della pubblicazione restano nei metadati AMQP.
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+Code = Annotated[
+    str, StringConstraints(strict=True, strip_whitespace=True, min_length=1)
+]
 
 
 class CheckRequested(BaseModel):
-    """Rappresenta il codice richiesto nel corpo HTTP e AMQP.
+    """Rappresenta un codice nel messaggio AMQP e nella query upstream.
 
     Accetta solo una stringa non vuota dopo la rimozione degli spazi ai
     bordi e rifiuta campi aggiuntivi. Request ID e message ID non fanno
@@ -23,24 +27,48 @@ class CheckRequested(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    code: Annotated[
-        str, StringConstraints(strict=True, strip_whitespace=True, min_length=1)
-    ]
+    code: Code
 
 
-class CheckAccepted(BaseModel):
-    """Espone gli identificativi di una pubblicazione confermata.
+class ChecksRequested(BaseModel):
+    """Valida l'intero batch HTTP prima di qualunque pubblicazione.
 
-    Entrambi compaiono nella risposta 202 e nei log, così si può seguire
-    il messaggio dalla richiesta HTTP fino al worker.
-
-    Attributes:
-        request_id: Richiesta HTTP che potrà generare più messaggi.
-        message_id: Singolo messaggio pubblicato per questa richiesta.
+    Ordine e duplicati sono significativi: ogni posizione genera un lavoro.
+    Il limite mantiene piccoli e leggibili gli esperimenti del laboratorio.
     """
 
-    request_id: UUID
+    model_config = ConfigDict(extra="forbid")
+
+    codes: list[Code] = Field(min_length=1, max_length=20)
+
+
+class CheckPublication(BaseModel):
+    """Descrive l'esito osservato per una posizione del batch.
+
+    Attributes:
+        code: Codice normalizzato, anche se compare in altre posizioni.
+        message_id: ID assegnato prima del primo publish, anche ai lavori non tentati.
+        status: Pubblicazione riuscita, fallita, incerta oppure non tentata.
+        reason: Causa pubblica, presente soltanto per fallimento o incertezza.
+    """
+
+    code: str
     message_id: UUID
+    status: Literal["published", "failed", "unknown", "not_attempted"] = "not_attempted"
+    reason: str | None = None
+
+
+class ChecksAccepted(BaseModel):
+    """Espone richiesta condivisa ed esiti nell'ordine dei codici ricevuti."""
+
+    request_id: UUID
+    items: list[CheckPublication]
+
+
+class ChecksFailed(ChecksAccepted):
+    """Riporta anche il motivo per cui l'intero batch non è stato accettato."""
+
+    detail: str = "Pubblicazione del batch non completata"
 
 
 class CheckResult(CheckRequested):

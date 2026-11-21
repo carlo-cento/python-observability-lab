@@ -10,6 +10,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Literal
 
 import aio_pika
 from aio_pika.abc import (
@@ -20,13 +21,12 @@ from aio_pika.abc import (
 )
 from aio_pika.exceptions import AMQPError, DeliveryError, PublishError
 from aiormq import spec
-from opentelemetry.trace import NoOpTracer, SpanKind, Tracer
-from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+from opentelemetry import trace
+from opentelemetry.trace import NoOpTracer, Tracer
 
 from observability_lab.contracts import CheckRequested
 from observability_lab.logging import log_event
 from observability_lab.settings import Settings
-from observability_lab.tracing import record_failure
 
 logger = logging.getLogger(__name__)
 TRANSPORT_ERRORS = (AMQPError, ConnectionError, OSError, RuntimeError, TimeoutError)
@@ -39,14 +39,21 @@ class PublicationFailed(Exception):
     o credenziali nella risposta HTTP.
     """
 
-    def __init__(self, reason: str) -> None:
+    def __init__(
+        self, reason: str, *, outcome: Literal["failed", "unknown"] | None = None
+    ) -> None:
         """Conserva la causa da riportare al chiamante.
 
         Args:
             reason: Codice pubblico che distingue il tipo di fallimento.
+            outcome: Fallimento accertato o esito incerto; se omesso, solo
+                ritorni e conferme negative sono considerati fallimenti certi.
         """
         super().__init__(reason)
         self.reason = reason
+        self.outcome = outcome or (
+            "failed" if reason in ("unroutable", "negative_confirmation") else "unknown"
+        )
 
 
 def build_message(
@@ -160,49 +167,41 @@ class Broker:
             PublicationFailed: Instradamento, conferma o trasporto falliti
                 oppure non accertabili entro il timeout.
         """
-        with self.tracer.start_as_current_span(
-            f"publish {self.settings.exchange_name}",
-            kind=SpanKind.PRODUCER,
-            attributes={
-                "messaging.system": "rabbitmq",
-                "messaging.destination.name": self.settings.exchange_name,
-                "messaging.operation.type": "send",
-                "messaging.rabbitmq.destination.routing_key": self.settings.routing_key,
-                "messaging.message.id": message_id,
-                "lab.request_id": request_id,
-            },
-        ) as span:
-            try:
-                # Il timeout esterno copre anche ready(), che attende il recupero.
-                async with asyncio.timeout(self.settings.operation_timeout):
-                    await self.channel.ready()
-                    message = build_message(check, request_id, message_id)
-                    TraceContextTextMapPropagator().inject(message.headers)
-                    span.set_attribute("lab.sent_at", message.headers["sent_at"])
-                    span.add_event("message_sent")
-                    # Mandatory fa emergere un ritorno anche con confirm positivo.
-                    result = await self.exchange.publish(
-                        message,
-                        routing_key=self.settings.routing_key,
-                        mandatory=True,
-                        timeout=self.settings.operation_timeout,
-                    )
-                    if not isinstance(result, spec.Basic.Ack):
-                        raise PublicationFailed("missing_confirmation")
-            except PublishError as exc:
-                raise PublicationFailed("unroutable") from exc
-            except DeliveryError as exc:
-                raise PublicationFailed("negative_confirmation") from exc
-            # Dopo un timeout non sappiamo se il broker abbia ricevuto il messaggio.
-            except TimeoutError as exc:
-                raise PublicationFailed("confirmation_timeout") from exc
-            except TRANSPORT_ERRORS as exc:
-                raise PublicationFailed("connection_lost") from exc
-            except asyncio.CancelledError as exc:
-                record_failure(span, exc)
-                raise
-            else:
-                span.set_attribute("lab.outcome", "success")
+        attempted = False
+        span = trace.get_current_span()
+        fields = {"messaging.message.id": message_id, "lab.request_id": request_id}
+        try:
+            # Un solo budget comprende sia ready() sia attesa del confirm.
+            async with asyncio.timeout(self.settings.operation_timeout):
+                span.add_event("publisher_wait_started", attributes=fields)
+                await self.channel.ready()
+                span.add_event("publisher_ready", attributes=fields)
+                message = build_message(check, request_id, message_id)
+                span.add_event(
+                    "message_sent",
+                    attributes={**fields, "lab.sent_at": message.headers["sent_at"]},
+                )
+                attempted = True
+                result = await self.exchange.publish(
+                    message,
+                    routing_key=self.settings.routing_key,
+                    mandatory=True,
+                    timeout=self.settings.operation_timeout,
+                )
+                if not isinstance(result, spec.Basic.Ack):
+                    raise PublicationFailed("missing_confirmation")
+        except PublishError as exc:
+            raise PublicationFailed("unroutable") from exc
+        except DeliveryError as exc:
+            raise PublicationFailed("negative_confirmation") from exc
+        except TimeoutError as exc:
+            raise PublicationFailed(
+                "confirmation_timeout", outcome="unknown" if attempted else "failed"
+            ) from exc
+        except TRANSPORT_ERRORS as exc:
+            raise PublicationFailed(
+                "connection_lost", outcome="unknown" if attempted else "failed"
+            ) from exc
 
 
 @asynccontextmanager

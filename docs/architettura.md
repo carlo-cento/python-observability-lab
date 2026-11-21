@@ -2,16 +2,16 @@
 
 [Indice della guida](README.md) · [Messaggistica](messaggistica.md) · [Esperimenti](esperimenti.md) · [Glossario](glossario.md)
 
-## Sei servizi e un messaggio
+## Sei servizi e un batch
 
 Il laboratorio esegue sei servizi con [Docker Compose](../compose.yaml): API FastAPI, RabbitMQ, worker asincrono, upstream HTTP, OpenTelemetry Collector e Jaeger.
 
 ```mermaid
 flowchart TB
-    client["Client HTTP"] -->|"POST /checks: code ABC123"| api["API"]
+    client["Client HTTP"] -->|"POST /checks: codes A, B, A"| api["API"]
     api -->|"pubblicazione"| rabbitmq["RabbitMQ"]
     rabbitmq -->|"confirm positivo, nessun ritorno"| api
-    api -->|"202: request_id, message_id"| client
+    api -->|"202: request_id, items"| client
     rabbitmq -->|"consegna"| worker["worker<br/>validazione e handler"]
     worker -->|"ack dopo il successo"| rabbitmq
     worker -->|"GET /lookup"| upstream["upstream HTTP<br/>latenza ed errori controllabili"]
@@ -26,7 +26,7 @@ flowchart TB
     rabbitmq --> volume[("volume nominato<br/>rabbitmq-data")]
 ```
 
-L'API accetta un solo codice per richiesta. Il worker valida il messaggio, consulta upstream e valida la risposta prima dell'ack. Il risultato dimostrativo è visibile nei log e nelle trace; non esiste un endpoint per recuperare i risultati del lavoro asincrono.
+L'API accetta da 1 a 20 codici per richiesta e pubblica un messaggio per ogni occorrenza. Tutti condividono il request ID e hanno message ID distinti; ordine e duplicati sono preservati. Il worker limita separatamente consegne senza settlement e handler attivi, consulta upstream e valida la risposta prima dell'ack. Il risultato è visibile nei log e nelle trace; non esiste un endpoint dei risultati.
 
 La separazione tra API e worker permette di accettare lavoro anche quando il consumer è fermo: il messaggio può attendere nel broker. La risposta HTTP conferma la pubblicazione accettata e instradata. Il significato delle conferme e degli esiti incerti è spiegato in [messaggistica](messaggistica.md).
 
@@ -47,17 +47,23 @@ All'arresto il worker ferma nuove consegne, attende i callback entro il limite c
 ## Una trace attraverso i processi
 
 ```text
-POST /checks                    SERVER, api
-└─ publish lab.checks            PRODUCER, api
-   └─ consume lab.checks.worker  CONSUMER, worker
-      └─ process_check           INTERNAL, worker
-         └─ GET                 CLIENT, worker
-            └─ GET /lookup      SERVER, upstream
+POST /checks                            SERVER, api
+├─ lab.checks,check.requested send       PRODUCER, api (messaggio A)
+│  └─ lab.checks receive                 CONSUMER, worker
+│     └─ process_check                   INTERNAL, worker
+│        └─ GET                         CLIENT, worker
+│           └─ GET /lookup              SERVER, upstream
+└─ lab.checks,check.requested send       PRODUCER, api (messaggio B)
+   └─ ... stessa catena per il secondo messaggio
 ```
 
-L'instrumentazione ufficiale FastAPI gestisce lo span HTTP e il contesto in ingresso; gli span ASGI tecnici `send` e `receive` sono esclusi. Il codice del laboratorio crea gli span AMQP e usa il propagatore W3C per iniettare negli header il contesto del producer. Il worker lo estrae partendo da un contesto vuoto e lo applica soltanto alla consegna corrente. Un header assente o invalido produce una nuova trace nel worker.
+Le instrumentazioni ufficiali FastAPI, HTTPX e aio-pika gestiscono span di trasporto e propagazione; gli span ASGI tecnici `send` e `receive` sono esclusi. Il codice del laboratorio mantiene soltanto lo span applicativo `process_check` e arricchisce il consumer corrente con tempi, eventi ed errori. Un batch riuscito di N elementi produce **1 + 5N span**, senza span AMQP manuali duplicati.
 
-Il producer comprende attesa del canale, pubblicazione e conferma; il consumer va dalla ricezione all'esito di ack/reject. Lo span interno delimita l'handler. Una relazione parent/child esprime causalità: il consumo può proseguire dopo la fine del producer o iniziare prima del suo confirm. I relativi intervalli non devono essere interamente annidati.
+Il producer automatico comprende la chiamata di publish e il confirm; l'attesa preliminare del canale resta nello span HTTP, con eventi `publisher_wait_started`, `publisher_ready` e `message_sent` associati al message ID. Il consumer comprende attesa dello slot, handler e settlement. Una relazione parent/child esprime causalità: il consumo può proseguire dopo la fine del producer o iniziare prima del confirm; gli intervalli non devono essere interamente annidati.
+
+I nomi e gli attributi AMQP sono quelli emessi dall'instrumentazione fissata, inclusi `messaging.message.id` e `messaging.conversation_id`. I collaudi identificano i rami tramite kind, ID e parent, senza dipendere dal nome del producer o consumer. Gli errori prima del publish e i timeout esterni sono registrati nello span HTTP: un producer terminato per cancellazione non è necessariamente marcato come errore dall'instrumentazione ufficiale.
+
+`instrument_amqp` installa i wrapper durante il ciclo di vita del servizio e li rimuove dopo la chiusura AMQP, senza impostare un provider globale. I wrapper agiscono sull'intero processo: API e worker usano processi separati; i test con provider distinti separano le fasi di pubblicazione e consumo. Un adattatore del propagatore configurato ignora header non testuali, parte da contesto vuoto e ripristina il propagatore precedente all'uscita. Header assenti o invalidi generano una nuova trace nel worker, senza contaminazioni tra callback.
 
 L'instrumentazione ufficiale HTTPX crea lo span client e propaga il contesto W3C; FastAPI upstream estrae il parent remoto. Non si aggiungono span HTTP manuali. Il risultato compare in `lab.upstream.result=ok` sullo span dell'handler e del server; `/health` è escluso dalle trace. La [guida HTTP](messaggistica.md#consultazione-http-e-risultato) descrive contratto e fallimenti.
 
@@ -69,25 +75,26 @@ Jaeger usa storage in memoria: riavviarlo elimina le trace. Log e trace restano 
 
 | File | Elementi principali e responsabilità |
 |---|---|
-| [contracts.py](../src/observability_lab/contracts.py) | `CheckRequested` valida input HTTP e body AMQP; `CheckAccepted` espone gli identificativi; `CheckResult` valida il risultato upstream |
-| [settings.py](../src/observability_lab/settings.py) | `Settings` legge configurazione, applica i default e valida nomi e timeout |
+| [contracts.py](../src/observability_lab/contracts.py) | `ChecksRequested` valida il batch HTTP; `CheckRequested` il messaggio singolo; `CheckPublication`, `ChecksAccepted` e `ChecksFailed` espongono gli esiti; `CheckResult` valida upstream |
+| [settings.py](../src/observability_lab/settings.py) | `Settings` legge la configurazione e valida nomi, timeout, prefetch e concorrenza |
 | [api.py](../src/observability_lab/api.py) | `create_app` costruisce FastAPI e configura l'instrumentazione HTTP; il lifespan gestisce broker ed export delle trace; `request_check` pubblica e traduce gli esiti in risposte HTTP |
 | [messaging.py](../src/observability_lab/messaging.py) | `build_message` serializza contratto e metadati; `declare_topology` prepara exchange, coda e binding; `open_broker` gestisce le risorse; `Broker.publish` attende conferma e instradamento |
-| [worker.py](../src/observability_lab/worker.py) | `delivery_timing` calcola la latenza di consegna; `Worker.start` registra il consumer; `handle_message` gestisce span e contesto della consegna, delegando validazione, handler e ack/reject a `_process_delivery`; `stop` drena il lavoro; `run_worker` gestisce broker, tracing e segnali; `main` avvia il processo |
+| [worker.py](../src/observability_lab/worker.py) | `delivery_timing` stima la latenza di consegna; `Worker.start` configura QoS e consumer; `handle_message` arricchisce il consumer automatico; `_process_delivery` attende il semaforo, valida, elabora e invia ack/reject; `stop` drena anche i callback in attesa; `run_worker` gestisce le risorse e i segnali |
 | [logging.py](../src/observability_lab/logging.py) | `configure_logging` configura stdout; `EventFormatter` produce JSON; `log_event` aggiunge esito e campi applicativi |
 | [http_client.py](../src/observability_lab/http_client.py) | `open_http_client` gestisce client condiviso, timeout e trasporto HTTP instrumentato |
 | [upstream.py](../src/observability_lab/upstream.py) | `create_app` costruisce il simulatore; `lookup` attende e risponde secondo configurazione; `health` verifica il server senza simulare guasti |
-| [tracing.py](../src/observability_lab/tracing.py) | `create_provider` prepara identità e campionamento; `export_traces` gestisce batch, exporter e shutdown; `record_failure` registra gli errori intercettati |
+| [tracing.py](../src/observability_lab/tracing.py) | `instrument_amqp` gestisce wrapper e propagatore tollerante; `create_provider` prepara identità e campionamento; `export_traces` gestisce export e shutdown; `record_failure` registra errori intercettati |
 | [verify_step1.py](../scripts/verify_step1.py) | Collauda i servizi in container, inclusi persistenza, riconnessione e shutdown |
 | [verify_step2.py](../scripts/verify_step2.py) | Verifica trace e parent tramite API Jaeger v3, correlazione dei log, backlog e guasto del Collector |
 | [verify_step3.py](../scripts/verify_step3.py) | Verifica successo, 503, timeout, scarto senza retry e recupero, ripristinando lo scenario iniziale |
+| [verify_step4.py](../scripts/verify_step4.py) | Confronta quattro combinazioni di prefetch e concorrenza su sei messaggi e 31 span, poi ripristina worker e upstream |
 
 Per leggere il codice, seguire contratti → API → messaggistica → worker, quindi i [test](../tests/). Questi ultimi mostrano anche i percorsi di errore e i limiti delle garanzie.
 
 ## Tecnologie già presenti
 
-Il runtime usa Python 3.13, `asyncio`, FastAPI/Uvicorn, Pydantic, `pydantic-settings`, `aio-pika`, `httpx` e OpenTelemetry. I log usano il modulo standard `logging` con un formatter JSON. L'instrumentazione automatica di `aio-pika` rimane disattivata fino alle verifiche del passo 4.
+Il runtime usa Python 3.13, `asyncio`, FastAPI/Uvicorn, Pydantic, `pydantic-settings`, `aio-pika`, `httpx` e OpenTelemetry. I log usano `logging` standard con un formatter JSON. Dal passo 4 anche AMQP usa l'instrumentazione automatica ufficiale.
 
 Le immagini sono fissate tramite digest e le dipendenze tramite manifest e lockfile. Il [Dockerfile](../Dockerfile) copia il codice e lo installa rispettando `uv.lock`, senza modalità editable; dopo una modifica occorre ricostruire i container.
 
-Batch, cache Redis e raccolta centralizzata dei log arriveranno nei passi descritti nel [piano](../dev/progetto.md). La [pagina di stato](../dev/stato.md) indica il prossimo incremento.
+Cache Redis e raccolta centralizzata dei log arriveranno nei passi descritti nel [piano](../dev/progetto.md). La [pagina di stato](../dev/stato.md) indica il prossimo incremento.

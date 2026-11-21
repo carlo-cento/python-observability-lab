@@ -28,20 +28,30 @@ from observability_lab.contracts import CheckRequested
 from observability_lab.http_client import open_http_client
 from observability_lab.logging import EventFormatter
 from observability_lab.settings import Settings
-from observability_lab.tracing import create_provider, export_traces
+from observability_lab.tracing import create_provider, export_traces, instrument_amqp
 from observability_lab.worker import Worker, process_check
+
+pytestmark = pytest.mark.usefixtures("amqp_methods")
 
 
 @pytest.mark.parametrize("status", [200, 503])
 @pytest.mark.parametrize("propagate", [True, False])
 @pytest.mark.asyncio
 async def test_trace_reaches_upstream_with_remote_http_parent(
-    traced_client, broker, message, tracing, remote_asgi, status, propagate
+    traced_client,
+    broker,
+    message,
+    tracing,
+    remote_asgi,
+    status,
+    propagate,
+    outgoing,
+    consumer,
 ):
     """HTTP resta collegato al worker anche quando manca la propagazione AMQP."""
-    response = await traced_client.post("/checks", json={"code": "ABC123"})
-    outgoing = broker.exchange.publish.await_args.args[0]
-    message.body, message.headers = outgoing.body, outgoing.headers.copy()
+    response = await traced_client.post("/checks", json={"codes": ["ABC123"]})
+    sent = outgoing()
+    message.body, message.headers = sent.body, sent.headers.copy()
     if not propagate:
         message.headers.pop("traceparent")
     app = upstream.create_app(
@@ -55,9 +65,9 @@ async def test_trace_reaches_upstream_with_remote_http_parent(
             tracer_provider=tracing[0]["worker"],
             transport=remote_asgi(app),
         ) as client:
-            await Worker(
-                worker_broker, partial(process_check, client=client)
-            ).handle_message(message)
+            worker = Worker(worker_broker, partial(process_check, client=client))
+            async with consumer(worker) as callback:
+                await callback(message)
     assert response.status_code == 202
     spans = tracing[1].get_finished_spans()
     assert len(spans) == 6
@@ -103,11 +113,19 @@ async def traced_client(monkeypatch, broker, tracing):
 
     monkeypatch.setattr(api, "open_broker", fake_broker)
     app = api.create_app(broker.settings, tracer_provider=tracing[0]["api"])
-    async with app.router.lifespan_context(app):
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test"
-        ) as client:
-            yield client
+
+    class LifespanTransport(httpx.ASGITransport):
+        """Chiude il producer prima della fase consumer con provider diverso."""
+
+        async def handle_async_request(self, request):
+            """Esegue il lifespan reale per la singola richiesta del test."""
+            async with app.router.lifespan_context(app):
+                return await super().handle_async_request(request)
+
+    async with httpx.AsyncClient(
+        transport=LifespanTransport(app=app), base_url="http://test"
+    ) as client:
+        yield client
 
 
 def test_building_app_does_not_start_exporter(monkeypatch) -> None:
@@ -228,7 +246,8 @@ async def test_failed_export_does_not_fail_publication(monkeypatch, broker) -> N
     provider = create_provider("api")
     broker.tracer = provider.get_tracer("test")
     async with export_traces(provider, broker.settings):
-        await broker.publish(CheckRequested(code="ABC123"), "r", "m")
+        with instrument_amqp(provider):
+            await broker.publish(CheckRequested(code="ABC123"), "r", "m")
     exporter.export.assert_called_once()
 
 
@@ -255,7 +274,7 @@ async def test_startup_failure_closes_tracing(monkeypatch, broker) -> None:
 
 @pytest.mark.asyncio
 async def test_http_publish_consume_share_trace(
-    traced_client, broker, message, tracing, monkeypatch
+    traced_client, broker, message, tracing, monkeypatch, outgoing, consumer
 ) -> None:
     """Il carrier trasporta il producer, non il server o il contesto del callback."""
     original_builder = messaging.build_message
@@ -267,15 +286,16 @@ async def test_http_publish_consume_share_trace(
         return outgoing
 
     monkeypatch.setattr(messaging, "build_message", build_with_extra_header)
-    response = await traced_client.post("/checks", json={"code": "ABC123"})
+    response = await traced_client.post("/checks", json={"codes": ["ABC123"]})
     assert response.status_code == 202
-    outgoing = broker.exchange.publish.await_args.args[0]
-    message.body = outgoing.body
-    message.headers = outgoing.headers.copy()
-    message.message_id = outgoing.message_id
-    message.correlation_id = outgoing.correlation_id
+    sent = outgoing()
+    message.body = sent.body
+    message.headers = sent.headers.copy()
+    message.message_id = sent.message_id
+    message.correlation_id = sent.correlation_id
     worker_broker = replace(broker, tracer=tracing[0]["worker"].get_tracer("test"))
-    await Worker(worker_broker, AsyncMock()).handle_message(message)
+    async with consumer(Worker(worker_broker, AsyncMock())) as callback:
+        await callback(message)
 
     spans = tracing[1].get_finished_spans()
     assert len(spans) == 4
@@ -291,9 +311,12 @@ async def test_http_publish_consume_share_trace(
     assert server.resource.attributes["service.name"] == "api"
     assert consumer.resource.attributes["service.name"] == "worker"
     assert processing.resource.attributes["service.name"] == "worker"
-    assert outgoing.headers["exercise"] == "preserved"
-    assert "sent_at" in outgoing.headers
-    assert response.json()["message_id"] == consumer.attributes["messaging.message.id"]
+    assert sent.headers["exercise"] == "preserved"
+    assert "sent_at" in sent.headers
+    assert (
+        response.json()["items"][0]["message_id"]
+        == consumer.attributes["messaging.message.id"]
+    )
     assert not trace.get_current_span().get_span_context().is_valid
 
 
@@ -303,7 +326,7 @@ async def test_http_accepts_remote_context(traced_client, tracing) -> None:
     header = f"00-{'a' * 32}-{'b' * 16}-01"
     response = await traced_client.post(
         "/checks",
-        json={"code": "ABC123"},
+        json={"codes": ["ABC123"]},
         headers={"traceparent": header, "tracestate": "lab=exercise"},
     )
     assert response.status_code == 202
@@ -324,8 +347,8 @@ async def test_http_accepts_remote_context(traced_client, tracing) -> None:
 @pytest.mark.asyncio
 async def test_failed_publish_marks_http_and_producer(traced_client, broker, tracing):
     """Una pubblicazione fallita conclude entrambi gli span con stato di errore."""
-    broker.exchange.publish.side_effect = TimeoutError()
-    response = await traced_client.post("/checks", json={"code": "ABC123"})
+    broker.channel.transport.basic_publish.side_effect = TimeoutError()
+    response = await traced_client.post("/checks", json={"codes": ["ABC123"]})
     assert response.status_code == 503
     spans = tracing[1].get_finished_spans()
     assert len(spans) == 2
@@ -337,14 +360,15 @@ async def test_failed_publish_marks_http_and_producer(traced_client, broker, tra
 @pytest.mark.parametrize("header", [None, "invalid", 123, b"invalid"])
 @pytest.mark.asyncio
 async def test_missing_or_invalid_context_starts_root_and_restores_ambient(
-    broker, message, tracing, header
+    broker, message, tracing, header, consumer
 ) -> None:
     """Un messaggio legacy non eredita il contesto ambientale del callback."""
     if header is not None:
         message.headers["traceparent"] = header
     broker.tracer = tracing[0]["worker"].get_tracer("test")
     with broker.tracer.start_as_current_span("unrelated") as ambient:
-        await Worker(broker, AsyncMock()).handle_message(message)
+        async with consumer(Worker(broker, AsyncMock())) as callback:
+            await callback(message)
         assert trace.get_current_span() is ambient
     consumer = next(
         span
@@ -358,7 +382,7 @@ async def test_missing_or_invalid_context_starts_root_and_restores_ambient(
 
 @pytest.mark.asyncio
 async def test_concurrent_deliveries_keep_their_context(
-    broker, message, tracing
+    broker, message, tracing, consumer
 ) -> None:
     """Callback sovrapposti mantengono i propri parent e log context separati."""
     incoming = []
@@ -393,7 +417,8 @@ async def test_concurrent_deliveries_keep_their_context(
         )
 
     worker = Worker(broker, handler)
-    await asyncio.gather(*(worker.handle_message(item) for item in incoming))
+    async with consumer(worker) as callback:
+        await asyncio.gather(*(callback(item) for item in incoming))
     assert observed == {code: context.trace_id for code, context in parents.items()}
     assert not trace.get_current_span().get_span_context().is_valid
     assert not worker.tasks
@@ -402,7 +427,7 @@ async def test_concurrent_deliveries_keep_their_context(
 @pytest.mark.parametrize("failure", ["invalid_body", "handler", "ack", "reject"])
 @pytest.mark.asyncio
 async def test_consumption_failures_end_error_spans(
-    broker, message, tracing, failure
+    broker, message, tracing, failure, consumer
 ) -> None:
     """Gli errori intercettati restano visibili anche quando non vengono rilanciati."""
     broker.tracer = tracing[0]["worker"].get_tracer("test")
@@ -415,7 +440,8 @@ async def test_consumption_failures_end_error_spans(
         message.ack.side_effect = ConnectionError("ack uncertain")
     if failure == "reject":
         message.reject.side_effect = ConnectionError("reject uncertain")
-    await Worker(broker, handler).handle_message(message)
+    async with consumer(Worker(broker, handler)) as callback:
+        await callback(message)
     consumer = next(
         span
         for span in tracing[1].get_finished_spans()
@@ -428,7 +454,7 @@ async def test_consumption_failures_end_error_spans(
 
 @pytest.mark.asyncio
 async def test_cancelled_consumption_ends_spans_without_settling(
-    broker, message, tracing
+    broker, message, tracing, consumer
 ) -> None:
     """La cancellazione chiude gli span e lascia il messaggio senza ack/reject."""
     started = asyncio.Event()
@@ -440,11 +466,12 @@ async def test_cancelled_consumption_ends_spans_without_settling(
         await asyncio.Event().wait()
 
     worker = Worker(broker, handler)
-    task = asyncio.create_task(worker.handle_message(message))
-    await asyncio.wait_for(started.wait(), timeout=1)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    async with consumer(worker) as callback:
+        task = asyncio.create_task(callback(message))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
     spans = tracing[1].get_finished_spans()
     assert len(spans) == 2
     assert all(span.status.status_code == StatusCode.ERROR for span in spans)
@@ -457,11 +484,12 @@ async def test_cancelled_consumption_ends_spans_without_settling(
 @pytest.mark.parametrize("sent_at", [None, "bad", "2026-11-08T10:00:00", 123])
 @pytest.mark.asyncio
 async def test_invalid_sent_at_does_not_fail_processing(
-    broker, message, tracing, sent_at
+    broker, message, tracing, sent_at, consumer
 ) -> None:
     """Timestamp mancanti o invalidi omettono la stima senza scartare il messaggio."""
     message.headers["sent_at"] = sent_at
-    await Worker(broker, AsyncMock()).handle_message(message)
+    async with consumer(Worker(broker, AsyncMock())) as callback:
+        await callback(message)
     consumer = next(
         span
         for span in tracing[1].get_finished_spans()
@@ -473,20 +501,21 @@ async def test_invalid_sent_at_does_not_fail_processing(
 
 @pytest.mark.asyncio
 async def test_delivery_timing_and_processing_events(
-    broker, message, tracing, monkeypatch
+    broker, message, tracing, monkeypatch, consumer
 ) -> None:
     """L'attesa prima della ricezione è leggibile senza allungare lo span producer."""
     received_at = int(datetime(2026, 11, 8, 10, 0, 5, tzinfo=UTC).timestamp() * 1e9)
     message.headers["sent_at"] = "2026-11-08T10:00:00+00:00"
     monkeypatch.setattr("observability_lab.worker.time_ns", lambda: received_at)
-    await Worker(broker, AsyncMock()).handle_message(message)
+    async with consumer(Worker(broker, AsyncMock())) as callback:
+        await callback(message)
     consumer = next(
         span
         for span in tracing[1].get_finished_spans()
         if span.kind == SpanKind.CONSUMER
     )
     assert consumer.attributes["lab.delivery_latency_ms"] == pytest.approx(5000)
-    assert consumer.start_time == received_at
+    assert consumer.events[0].timestamp == received_at
     assert [event.name for event in consumer.events] == [
         "message_received",
         "processing_started",
@@ -511,3 +540,146 @@ def test_json_logs_include_current_ids_only_when_valid(tracing) -> None:
     outside = json.loads(formatter.format(record))
     assert "trace_id" not in outside
     assert "span_id" not in outside
+
+
+@pytest.mark.asyncio
+async def test_batch_has_one_remote_branch_per_occurrence(
+    traced_client, broker, message, tracing, remote_asgi, consumer
+):
+    """Tre posizioni, anche uguali, restano tre rami corretti in una sola trace."""
+    response = await traced_client.post("/checks", json={"codes": ["A", "B", "A"]})
+    assert response.status_code == 202
+    incoming = []
+    for call in broker.channel.transport.basic_publish.await_args_list:
+        args = call.kwargs
+        properties = args["properties"]
+        incoming.append(
+            type(message)(
+                **{
+                    **vars(message),
+                    "body": args["body"],
+                    "headers": properties.headers,
+                    "message_id": properties.message_id,
+                    "correlation_id": properties.correlation_id,
+                    "ack": AsyncMock(),
+                    "reject": AsyncMock(),
+                }
+            )
+        )
+    app = upstream.create_app(
+        Settings(_env_file=None, upstream_delay_ms=10),
+        tracer_provider=tracing[0]["upstream"],
+    )
+    broker.tracer = tracing[0]["worker"].get_tracer("test")
+    async with open_http_client(
+        broker.settings,
+        tracer_provider=tracing[0]["worker"],
+        transport=remote_asgi(app),
+    ) as client:
+        async with consumer(
+            Worker(broker, partial(process_check, client=client))
+        ) as callback:
+            await asyncio.gather(*(callback(item) for item in incoming))
+    spans = tracing[1].get_finished_spans()
+    assert len(spans) == 16
+    assert len({span.context.trace_id for span in spans}) == 1
+    root = next(span for span in spans if span.name == "POST /checks")
+    for item in response.json()["items"]:
+        producers = [
+            s
+            for s in spans
+            if s.kind == SpanKind.PRODUCER
+            and s.attributes["messaging.message.id"] == item["message_id"]
+        ]
+        consumers = [
+            s
+            for s in spans
+            if s.kind == SpanKind.CONSUMER
+            and s.attributes["messaging.message.id"] == item["message_id"]
+        ]
+        assert len(producers) == len(consumers) == 1
+        producer, consumed = producers[0], consumers[0]
+        assert producer.parent.span_id == root.context.span_id
+        assert consumed.parent.span_id == producer.context.span_id
+        assert consumed.parent.is_remote
+        processing = next(
+            s
+            for s in spans
+            if s.parent and s.parent.span_id == consumed.context.span_id
+        )
+        assert processing.attributes["lab.code"] == item["code"]
+        http = next(
+            s
+            for s in spans
+            if s.parent and s.parent.span_id == processing.context.span_id
+        )
+        remote = next(
+            s for s in spans if s.parent and s.parent.span_id == http.context.span_id
+        )
+        assert remote.parent.is_remote
+    assert not trace.get_current_span().get_span_context().is_valid
+
+
+def test_amqp_instrumentation_restores_process_state_on_failure(tracing):
+    """Anche un avvio fallito ripristina wrapper e propagatore del chiamante."""
+    from opentelemetry import propagate
+    from opentelemetry.instrumentation.aio_pika import AioPikaInstrumentor
+
+    previous = propagate.get_global_textmap()
+    with pytest.raises(ValueError):
+        with instrument_amqp(tracing[0]["api"]):
+            with pytest.raises(RuntimeError, match="gi.* attiva"):
+                with instrument_amqp(tracing[0]["worker"]):
+                    pass
+            raise ValueError("startup")
+    assert propagate.get_global_textmap() is previous
+    assert not AioPikaInstrumentor().is_instrumented_by_opentelemetry
+
+
+@pytest.mark.asyncio
+async def test_slot_wait_uses_monotonic_clock_despite_wall_clock_change(
+    broker, message, tracing, consumer, monkeypatch
+):
+    """L'attesa dello slot resta corretta anche se l'orologio UTC torna indietro."""
+    broker.settings.worker_concurrency = 1
+    clock = {"elapsed": 0, "utc": 2_000_000_000}
+    monkeypatch.setattr(
+        "observability_lab.worker.monotonic_ns", lambda: clock["elapsed"]
+    )
+    monkeypatch.setattr("observability_lab.worker.time_ns", lambda: clock["utc"])
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def handler(check):
+        """Mantiene il primo slot occupato mentre arriva un altro messaggio."""
+        entered.set()
+        await release.wait()
+
+    second = type(message)(
+        **{
+            **vars(message),
+            "message_id": "second",
+            "ack": AsyncMock(),
+            "reject": AsyncMock(),
+        }
+    )
+    worker = Worker(broker, handler)
+    async with consumer(worker) as callback:
+        first_task = asyncio.create_task(callback(message))
+        await asyncio.wait_for(entered.wait(), 1)
+        second_task = asyncio.create_task(callback(second))
+        await asyncio.sleep(0)
+        try:
+            assert len(worker.tasks) == 2
+            clock.update(elapsed=500_000_000, utc=1_000_000_000)
+            release.set()
+            await asyncio.wait_for(asyncio.gather(first_task, second_task), 1)
+        finally:
+            release.set()
+            await asyncio.gather(first_task, second_task, return_exceptions=True)
+    consumed = next(
+        s
+        for s in tracing[1].get_finished_spans()
+        if s.kind == SpanKind.CONSUMER
+        and s.attributes["messaging.message.id"] == "second"
+    )
+    assert consumed.attributes["lab.worker_wait_ms"] == 500

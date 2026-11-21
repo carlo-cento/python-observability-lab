@@ -25,10 +25,21 @@ from verify_step1 import (
 
 JAEGER = f"http://127.0.0.1:{os.getenv('LAB_JAEGER_PORT', '16686')}"
 SERVER = "POST /checks"
-PRODUCER = "publish lab.checks"
-CONSUMER = "consume lab.checks.worker"
+PRODUCER = "AMQP producer"
+CONSUMER = "AMQP consumer"
 PROCESSING = "process_check"
 HTTP_SERVER = "GET /lookup"
+
+
+def matches_operation(span: dict, operation: str) -> bool:
+    """Riconosce AMQP da kind e sistema, indipendentemente dal nome dello span."""
+    kinds = {PRODUCER: Span.SPAN_KIND_PRODUCER, CONSUMER: Span.SPAN_KIND_CONSUMER}
+    if operation in kinds:
+        return (
+            span["kind"] == kinds[operation]
+            and attributes(span).get("messaging.system") == "rabbitmq"
+        )
+    return span["name"] == operation
 
 
 def attributes(span: dict) -> dict:
@@ -49,7 +60,9 @@ def log_context(message_id: str, service: str) -> dict:
     return {}
 
 
-def find_trace(message_id: str, service: str, operations: set[str]) -> dict:
+def find_trace(
+    message_id: str, service: str, operations: set[str], *, minimum_spans: int = 0
+) -> dict:
     """Attende gli span richiesti nella trace del messaggio specifico.
 
     L'API v3 restituisce OTLP JSON. Il trace ID viene dai log correlati;
@@ -59,6 +72,7 @@ def find_trace(message_id: str, service: str, operations: set[str]) -> dict:
         message_id: ID applicativo da cercare nei log correlati.
         service: Servizio da cui leggere il contesto nei log, ``api`` o ``worker``.
         operations: Nomi degli span che devono essere già disponibili.
+        minimum_spans: Numero minimo di span prima di accettare una trace batch.
 
     Returns:
         Trace con span e identità dei servizi ricavati dall'OTLP JSON di Jaeger.
@@ -78,7 +92,10 @@ def find_trace(message_id: str, service: str, operations: set[str]) -> dict:
                 for scope in resource.get("scopeSpans", [])
                 for span in scope.get("spans", [])
             ]
-            if operations <= {span["name"] for span in spans}:
+            if len(spans) >= minimum_spans and all(
+                any(matches_operation(span, operation) for span in spans)
+                for operation in operations
+            ):
                 found.update(traceId=trace_id, spans=spans)
                 return True
         return False
@@ -89,7 +106,7 @@ def find_trace(message_id: str, service: str, operations: set[str]) -> dict:
 
 def span_named(trace: dict, name: str) -> dict:
     """Richiede uno span unico con il nome atteso, rilevando anche duplicazioni."""
-    matches = [span for span in trace["spans"] if span["name"] == name]
+    matches = [span for span in trace["spans"] if matches_operation(span, name)]
     assert len(matches) == 1, (name, len(matches))
     return matches[0]
 
@@ -105,15 +122,21 @@ def assert_http_chain(trace: dict, processing: dict) -> tuple[dict, dict]:
     clients = [
         span
         for span in trace["spans"]
-        if span["service"] == "worker" and span["kind"] == Span.SPAN_KIND_CLIENT
+        if span["service"] == "worker"
+        and span["kind"] == Span.SPAN_KIND_CLIENT
+        and span.get("parentSpanId") == processing["spanId"]
     ]
+    assert len(clients) == 1, trace
+    client = clients[0]
     servers = [
         span
         for span in trace["spans"]
-        if span["service"] == "upstream" and span["kind"] == Span.SPAN_KIND_SERVER
+        if span["service"] == "upstream"
+        and span["kind"] == Span.SPAN_KIND_SERVER
+        and span.get("parentSpanId") == client["spanId"]
     ]
     assert len(clients) == len(servers) == 1, trace
-    client, server = clients[0], servers[0]
+    server = servers[0]
     assert_parent(client, processing)
     assert_parent(server, client)
     return client, server
@@ -178,7 +201,7 @@ def connected_trace(message_id: str, *, minimum_delay_ms: float = 0) -> dict:
 
 
 def disconnected_trace() -> None:
-    """Verifica il controllo negativo dopo la rimozione temporanea dell'inject."""
+    """Verifica due trace con propagazione temporaneamente disabilitata nell'API."""
     message_id = publish("STEP2-NO-CONTEXT")
     wait_consumed(message_id)
     api_trace = find_trace(message_id, "api", {SERVER, PRODUCER})
@@ -218,7 +241,7 @@ def main() -> None:
     parser.add_argument(
         "--expect-disconnected",
         action="store_true",
-        help="attende due trace, dopo aver disabilitato temporaneamente l'inject",
+        help="attende due trace, con OTEL_PROPAGATORS=none nella sola API",
     )
     arguments = parser.parse_args()
     wait_until(lambda: request_json(API + "/openapi.json")[0] == 200, "API pronta")
@@ -236,7 +259,7 @@ def main() -> None:
         wait_worker()
         trace = connected_trace(message_id, minimum_delay_ms=5000)
         delay = attributes(span_named(trace, CONSUMER))["lab.delivery_latency_ms"]
-        print(f"OK backlog: {delay:.0f} ms da invio a ricezione; prefetch=1")
+        print(f"OK backlog: {delay:.0f} ms da invio a ricezione; un messaggio")
         collector_outage()
         connected_trace(publish("STEP2-RESTORED"))
     finally:

@@ -26,6 +26,8 @@ class Settings(BaseSettings):
         operation_timeout: Tempo massimo per le operazioni AMQP, in secondi.
         reconnect_interval: Intervallo tra i tentativi di recupero, in secondi.
         shutdown_timeout: Tempo concesso al worker per drenare, in secondi.
+        worker_prefetch: Massimo numero di consegne senza settlement per consumer.
+        worker_concurrency: Massimo numero di handler attivi nel worker.
         otlp_traces_endpoint: URL HTTP completo del ricevitore OTLP delle trace.
         upstream_base_url: Indirizzo HTTP del servizio di consultazione.
         upstream_timeout: Timeout delle singole fasi HTTP, in secondi.
@@ -45,6 +47,8 @@ class Settings(BaseSettings):
     operation_timeout: float = Field(default=5, gt=0)
     reconnect_interval: float = Field(default=2, gt=0)
     shutdown_timeout: float = Field(default=5, gt=0)
+    worker_prefetch: int = Field(default=4, gt=0, le=65535)
+    worker_concurrency: int = Field(default=2, gt=0)
     otlp_traces_endpoint: HttpUrl = HttpUrl("http://127.0.0.1:4318/v1/traces")
     upstream_base_url: HttpUrl = HttpUrl("http://127.0.0.1:8001")
     upstream_timeout: float = Field(default=2, gt=0, allow_inf_nan=False)

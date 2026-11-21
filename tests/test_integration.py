@@ -20,6 +20,7 @@ from observability_lab.contracts import CheckRequested
 from observability_lab.http_client import open_http_client
 from observability_lab.messaging import Broker, open_broker
 from observability_lab.settings import Settings
+from observability_lab.tracing import instrument_amqp
 from observability_lab.worker import Worker, process_check
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -44,29 +45,30 @@ async def test_real_broker_to_http_upstream(
         Settings(_env_file=None, upstream_delay_ms=0, upstream_status_code=status),
         tracer_provider=tracing[0]["upstream"],
     )
-    async with app.router.lifespan_context(app):
-        async with open_http_client(
-            real_broker.settings,
-            tracer_provider=tracing[0]["worker"],
-            transport=remote_asgi(app),
-        ) as client:
-            async with open_broker(
+    response = await real_client.post("/checks", json={"codes": ["ABC123"]})
+    assert response.status_code == 202
+    with instrument_amqp(tracing[0]["worker"]):
+        async with app.router.lifespan_context(app):
+            async with open_http_client(
                 real_broker.settings,
-                "integration-worker",
-                tracer=tracing[0]["worker"].get_tracer("test"),
-            ) as worker_broker:
-                worker = Worker(worker_broker, partial(process_check, client=client))
-                await worker.start()
-                try:
-                    response = await real_client.post(
-                        "/checks", json={"code": "ABC123"}
+                tracer_provider=tracing[0]["worker"],
+                transport=remote_asgi(app),
+            ) as client:
+                async with open_broker(
+                    real_broker.settings,
+                    "integration-worker",
+                    tracer=tracing[0]["worker"].get_tracer("test"),
+                ) as worker_broker:
+                    worker = Worker(
+                        worker_broker, partial(process_check, client=client)
                     )
-                    assert response.status_code == 202
-                    await asyncio.wait_for(settled.wait(), timeout=5)
-                finally:
-                    await worker.stop()
+                    await worker.start()
+                    try:
+                        await asyncio.wait_for(settled.wait(), timeout=5)
+                    finally:
+                        await worker.stop()
     expected = "message_acked" if status == 200 else "message_rejected"
-    assert observed == [(expected, response.json()["message_id"])]
+    assert observed == [(expected, response.json()["items"][0]["message_id"])]
     spans = tracing[1].get_finished_spans()
     assert len(spans) == 6
     assert len({s.context.trace_id for s in spans}) == 1
@@ -110,11 +112,19 @@ async def real_client(monkeypatch: pytest.MonkeyPatch, real_broker: Broker, trac
 
     monkeypatch.setattr(api, "open_broker", shared_broker)
     app = api.create_app(real_broker.settings, tracer_provider=tracing[0]["api"])
-    async with app.router.lifespan_context(app):
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test"
-        ) as client:
-            yield client
+
+    class LifespanTransport(httpx.ASGITransport):
+        """Separa le fasi con provider AMQP diversi nello stesso processo."""
+
+        async def handle_async_request(self, request):
+            """Avvia e chiude il lifespan API per la singola pubblicazione."""
+            async with app.router.lifespan_context(app):
+                return await super().handle_async_request(request)
+
+    async with httpx.AsyncClient(
+        transport=LifespanTransport(app=app), base_url="http://test"
+    ) as client:
+        yield client
 
 
 async def test_http_to_broker_to_worker(
@@ -135,10 +145,10 @@ async def test_http_to_broker_to_worker(
     worker = Worker(real_broker, handler)
     await worker.start()
     try:
-        response = await real_client.post("/checks", json={"code": "ABC123"})
+        response = await real_client.post("/checks", json={"codes": ["ABC123"]})
         assert response.status_code == 202
         await asyncio.wait_for(acknowledged.wait(), timeout=5)
-        assert observed["message_id"] == response.json()["message_id"]
+        assert observed["message_id"] == response.json()["items"][0]["message_id"]
         assert observed["request_id"] == response.json()["request_id"]
         handler.assert_awaited_once_with(CheckRequested(code="ABC123"))
     finally:
@@ -150,10 +160,10 @@ async def test_publication_with_worker_stopped(
     real_broker: Broker, real_client
 ) -> None:
     """Un 202 può precedere il consumo; il messaggio resta in coda e persistente."""
-    response = await real_client.post("/checks", json={"code": "ABC123"})
+    response = await real_client.post("/checks", json={"codes": ["ABC123"]})
     assert response.status_code == 202
     message = await real_broker.queue.get(timeout=5)
-    assert message.message_id == response.json()["message_id"]
+    assert message.message_id == response.json()["items"][0]["message_id"]
     assert message.correlation_id == response.json()["request_id"]
     assert message.delivery_mode == aio_pika.DeliveryMode.PERSISTENT
     assert json.loads(message.body) == {"code": "ABC123"}
@@ -166,9 +176,9 @@ async def test_unroutable_publish_is_503(real_broker: Broker, real_client) -> No
     await real_broker.queue.unbind(
         real_broker.exchange, routing_key=real_broker.settings.routing_key, timeout=5
     )
-    response = await real_client.post("/checks", json={"code": "ABC123"})
+    response = await real_client.post("/checks", json={"codes": ["ABC123"]})
     assert response.status_code == 503
-    assert response.json()["reason"] == "unroutable"
+    assert response.json()["items"][0]["reason"] == "unroutable"
     assert await real_broker.queue.get(fail=False, timeout=5) is None
 
 
@@ -249,19 +259,20 @@ async def test_trace_context_crosses_real_broker(
         monkeypatch.setattr(
             TraceContextTextMapPropagator, "inject", lambda *args, **kwargs: None
         )
-    async with open_broker(
-        real_broker.settings,
-        "integration-worker",
-        tracer=tracing[0]["worker"].get_tracer("test"),
-    ) as worker_broker:
-        worker = Worker(worker_broker, AsyncMock())
-        await worker.start()
-        try:
-            response = await real_client.post("/checks", json={"code": "ABC123"})
-            assert response.status_code == 202
-            await asyncio.wait_for(acknowledged.wait(), timeout=5)
-        finally:
-            await worker.stop()
+    response = await real_client.post("/checks", json={"codes": ["ABC123"]})
+    assert response.status_code == 202
+    with instrument_amqp(tracing[0]["worker"]):
+        async with open_broker(
+            real_broker.settings,
+            "integration-worker",
+            tracer=tracing[0]["worker"].get_tracer("test"),
+        ) as worker_broker:
+            worker = Worker(worker_broker, AsyncMock())
+            await worker.start()
+            try:
+                await asyncio.wait_for(acknowledged.wait(), timeout=5)
+            finally:
+                await worker.stop()
 
     spans = tracing[1].get_finished_spans()
     assert len(spans) == 4
@@ -280,4 +291,128 @@ async def test_trace_context_crosses_real_broker(
     else:
         assert consumer.parent is None
         assert consumer.context.trace_id != producer.context.trace_id
+    assert await real_broker.queue.get(fail=False, timeout=5) is None
+
+
+@pytest.mark.parametrize(("prefetch", "concurrency"), [(1, 3), (4, 2)])
+async def test_real_batch_limits_and_remote_branches(
+    real_broker, real_client, tracing, remote_asgi, monkeypatch, prefetch, concurrency
+):
+    """Broker e semaforo impongono limiti distinti senza confondere i rami."""
+    real_broker.settings.worker_prefetch = prefetch
+    real_broker.settings.worker_concurrency = concurrency
+    response = await real_client.post(
+        "/checks", json={"codes": ["A", "B", "A", "C", "D", "E"]}
+    )
+    assert response.status_code == 202
+    received, acked = [], []
+    deliveries_ready, slots_busy, release, finished = (
+        asyncio.Event() for _ in range(4)
+    )
+    active = maximum = 0
+
+    def record_event(logger, event, outcome, **fields):
+        """Conta consegne e settlement dei soli messaggi del test."""
+        if event == "message_received":
+            received.append(fields["message_id"])
+            if len(received) == prefetch:
+                deliveries_ready.set()
+        if event == "message_acked":
+            acked.append(fields["message_id"])
+            if len(acked) == 6:
+                finished.set()
+
+    monkeypatch.setattr(worker_module, "log_event", record_event)
+    app = upstream.create_app(
+        Settings(_env_file=None, upstream_delay_ms=0),
+        tracer_provider=tracing[0]["upstream"],
+    )
+    async with open_http_client(
+        real_broker.settings,
+        tracer_provider=tracing[0]["worker"],
+        transport=remote_asgi(app),
+    ) as client:
+
+        async def handler(check):
+            """Mantiene occupati gli slot prima di consultare upstream."""
+            nonlocal active, maximum
+            active += 1
+            maximum = max(maximum, active)
+            if active == min(prefetch, concurrency):
+                slots_busy.set()
+            try:
+                await release.wait()
+                await process_check(check, client=client)
+            finally:
+                active -= 1
+
+        with instrument_amqp(tracing[0]["worker"]):
+            real_broker.tracer = tracing[0]["worker"].get_tracer("test")
+            worker = Worker(real_broker, handler)
+            await worker.start()
+            try:
+                await asyncio.wait_for(deliveries_ready.wait(), 5)
+                await asyncio.wait_for(slots_busy.wait(), 5)
+                assert len(received) == prefetch
+                assert active == min(prefetch, concurrency)
+                assert not acked
+                release.set()
+                await asyncio.wait_for(finished.wait(), 5)
+            finally:
+                release.set()
+                await worker.stop()
+    assert maximum == min(prefetch, concurrency)
+    expected = {item["message_id"] for item in response.json()["items"]}
+    assert set(acked) == expected and len(acked) == 6
+    spans = tracing[1].get_finished_spans()
+    assert len(spans) == 31
+    assert len({span.context.trace_id for span in spans}) == 1
+    root = next(span for span in spans if span.name == "POST /checks")
+    for message_id in expected:
+        producer = next(
+            s
+            for s in spans
+            if s.kind == SpanKind.PRODUCER
+            and s.attributes["messaging.message.id"] == message_id
+        )
+        consumed = next(
+            s
+            for s in spans
+            if s.kind == SpanKind.CONSUMER
+            and s.attributes["messaging.message.id"] == message_id
+        )
+        assert producer.parent.span_id == root.context.span_id
+        assert consumed.parent.span_id == producer.context.span_id
+        assert consumed.parent.is_remote
+    assert await real_broker.queue.get(fail=False, timeout=5) is None
+
+
+async def test_real_batch_can_be_partially_routed(
+    real_broker, real_client, monkeypatch
+):
+    """La perdita del binding dopo il primo confirm non annulla il primo messaggio."""
+    publish = real_broker.publish
+
+    async def remove_binding_after_first(*args):
+        """Interrompe il routing soltanto dopo una pubblicazione confermata."""
+        await publish(*args)
+        await real_broker.queue.unbind(
+            real_broker.exchange,
+            routing_key=real_broker.settings.routing_key,
+            timeout=5,
+        )
+
+    monkeypatch.setattr(real_broker, "publish", remove_binding_after_first)
+    response = await real_client.post("/checks", json={"codes": ["A", "B", "C"]})
+    assert response.status_code == 503
+    items = response.json()["items"]
+    assert [item["status"] for item in items] == [
+        "published",
+        "failed",
+        "not_attempted",
+    ]
+    assert items[1]["reason"] == "unroutable"
+    delivery = await real_broker.queue.get(timeout=5)
+    assert delivery.message_id == items[0]["message_id"]
+    await delivery.ack()
     assert await real_broker.queue.get(fail=False, timeout=5) is None
