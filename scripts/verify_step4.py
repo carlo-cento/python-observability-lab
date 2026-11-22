@@ -1,6 +1,6 @@
 """Collauda batch, concorrenza e attese nei container conservando il volume.
 
-Interrompe e ricrea il worker e cambia temporaneamente lo scenario upstream.
+Ricrea il worker con cache disattivata e cambia lo scenario upstream.
 Richiede coda vuota, un consumer, topologia e timeout HTTP predefiniti.
 Ripristina la configurazione Compose iniziale senza modificare il file .env.
 """
@@ -11,6 +11,7 @@ import time
 from verify_step1 import (
     API,
     compose,
+    configure_worker,
     queue_state,
     request_json,
     wait_empty,
@@ -34,19 +35,6 @@ from verify_step2 import (
     span_named,
 )
 from verify_step3 import configure_upstream, worker_events
-
-
-def configure_worker(environment: dict[str, str]) -> None:
-    """Ricrea solo il worker e attende il consumer con i nuovi limiti."""
-    compose(
-        "up",
-        "-d",
-        "--no-deps",
-        "--force-recreate",
-        "worker",
-        environment=environment,
-    )
-    wait_worker()
 
 
 def maximum_overlap(spans: list[dict]) -> int:
@@ -98,6 +86,7 @@ def verify_batch(prefetch: int, concurrency: int) -> None:
         {
             "LAB_WORKER_PREFETCH": str(prefetch),
             "LAB_WORKER_CONCURRENCY": str(concurrency),
+            "LAB_CACHE_TTL_SECONDS": "0",
         }
     )
     ids = [item["message_id"] for item in items]
@@ -170,7 +159,11 @@ def main() -> None:
     }
     initial_worker = {
         key: str(config["worker"]["environment"][key])
-        for key in ("LAB_WORKER_PREFETCH", "LAB_WORKER_CONCURRENCY")
+        for key in (
+            "LAB_WORKER_PREFETCH",
+            "LAB_WORKER_CONCURRENCY",
+            "LAB_CACHE_TTL_SECONDS",
+        )
     }
     wait_until(lambda: request_json(API + "/openapi.json")[0] == 200, "API pronta")
     wait_worker()

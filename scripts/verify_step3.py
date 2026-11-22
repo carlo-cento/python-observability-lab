@@ -1,8 +1,8 @@
 """Collauda successo, errore HTTP e timeout del worker nei container.
 
 Richiede coda vuota, un consumer, topologia e timeout predefiniti, senza
-richieste concorrenti. Ricrea soltanto upstream per cambiare scenario e
-ripristina la configurazione iniziale anche in caso di errore.
+richieste concorrenti. Disattiva la cache nel worker, ricrea upstream per
+cambiare scenario e ripristina i valori iniziali anche in caso di errore.
 """
 
 import json
@@ -17,6 +17,7 @@ from verify_step1 import (
     wait_empty,
     wait_until,
     wait_worker,
+    without_cache,
 )
 from verify_step2 import (
     CONSUMER,
@@ -143,13 +144,14 @@ def main() -> None:
     wait_worker()
     state = queue_state()
     assert state.get("messages") == 0 and state.get("consumers") == 1, state
-    try:
-        verify_scenario(200, 500)
-        verify_scenario(503, 500)
-        verify_scenario(200, 3500, timeout=True)
-        verify_scenario(200, 500)
-    finally:
-        configure_upstream(initial)
+    with without_cache():
+        try:
+            verify_scenario(200, 500)
+            verify_scenario(503, 500)
+            verify_scenario(200, 3500, timeout=True)
+            verify_scenario(200, 500)
+        finally:
+            configure_upstream(initial)
 
 
 if __name__ == "__main__":

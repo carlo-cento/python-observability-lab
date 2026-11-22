@@ -2,7 +2,7 @@
 
 [Indice della guida](README.md) · [Architettura](architettura.md) · [Messaggistica](messaggistica.md) · [Glossario](glossario.md)
 
-Queste prove aiutano a osservare il comportamento dei passi 1–4. Eseguire i comandi dalla radice del repository, dopo l'[avvio dei servizi](../dev/sviluppo.md#avvio-dei-servizi). Usare un laboratorio senza altre richieste in corso; per le prove di persistenza partire dalla coda vuota. Salvo gli esperimenti HTTP dedicati, mantenere upstream nello scenario di successo predefinito.
+Queste prove aiutano a osservare il comportamento dei passi 1–5. Eseguire i comandi dalla radice del repository, dopo l'[avvio dei servizi](../dev/sviluppo.md#avvio-dei-servizi). Usare un laboratorio senza altre richieste in corso e partire dalla coda vuota per le prove di persistenza. Salvo gli esperimenti HTTP dedicati, mantenere upstream nello scenario di successo predefinito.
 
 La console RabbitMQ è disponibile con i valori predefiniti su [localhost:15672](http://localhost:15672), con credenziali locali `lab` / `lab`. Gli indirizzi e le credenziali negli esempi di questa pagina usano i default: se sono stati modificati, adeguarli secondo la [configurazione](../dev/sviluppo.md#configurazione). Osservare la coda `lab.checks.worker` senza usare la funzione di consumo della console.
 
@@ -89,18 +89,18 @@ Attendere che il broker sia pronto e che i client recuperino la connessione, poi
 
 ## Leggere la trace unica
 
-Inviare una richiesta come nel primo esperimento. Nei log dello stesso `message_id` trovare `trace_id`: API e worker devono riportare lo stesso valore, con `span_id` differenti.
+Per seguire l'intero percorso HTTP a sei span, impostare [il TTL a zero](../dev/sviluppo.md#scenario-redis) e inviare una richiesta come nel primo esperimento. Nei log dello stesso `message_id`, API e worker devono riportare lo stesso `trace_id` e `span_id` differenti.
 
 Aprire [Jaeger](http://localhost:16686), selezionare il servizio `api` e cercare le trace recenti; in alternativa aprire `http://localhost:16686/trace/<trace_id>`, sostituendo l'ID. L'esportazione usa batch: attendere qualche secondo prima di concludere che manchi una trace.
 
-La trace contiene sei operazioni:
+La trace mostra il percorso dal server API al server upstream.
 
 ```text
 POST /checks → lab.checks,check.requested send → lab.checks receive → process_check
                                                                     └─ GET → GET /lookup
 ```
 
-Controllare che il producer sia figlio dello span HTTP, il consumer figlio remoto del producer e `process_check` figlio del consumer. Lo span client `GET` è figlio dell'handler e `GET /lookup` ne eredita il contesto remoto. I servizi sono `api` per i primi due span, `worker` per i tre successivi e `upstream` per l'ultimo. Il `202` conferma la pubblicazione. Per verificare l'elaborazione, cercare `lab.upstream.result=ok` sullo span dell'handler e il log `message_acked` per lo stesso messaggio.
+Controllare che il producer sia figlio dello span HTTP, il consumer figlio remoto del producer e `process_check` figlio del consumer. Lo span client HTTP `GET` è figlio dell'handler e `GET /lookup` ne eredita il contesto remoto. Per verificare l'elaborazione, cercare `lab.upstream.result=ok` sullo span dell'handler e il log `message_acked` del messaggio. Ripristinare il TTL iniziale al termine della prova. Con la cache attiva, i figli di `process_check` dipendono dall'[esito Redis](#osservare-hit-miss-e-scadenza).
 
 ## Interrompere e ripristinare la propagazione
 
@@ -172,7 +172,7 @@ La nuova trace deve comparire in Jaeger. La sua persistenza rimane in memoria: r
 
 ## Distinguere lavoro e attesa HTTP
 
-Con upstream nello scenario predefinito, inviare una richiesta e seguire il suo `message_id` fino all'ack. Nella trace confrontare lo span `process_check` con gli span `GET` e `GET /lookup`: il server attende circa 500 ms tramite `asyncio.sleep`, senza bloccare l'event loop. Quella durata fa parte dell'elaborazione del worker e rappresenta attesa di rete per il chiamante. Non va sommata alla durata dell'handler, che già la comprende.
+Con upstream nello scenario predefinito e [TTL a zero](../dev/sviluppo.md#scenario-redis), inviare una richiesta e seguire il suo `message_id` fino all'ack. Nella trace confrontare `process_check` con gli span HTTP `GET` e `GET /lookup`. Il server attende circa 500 ms tramite `asyncio.sleep`, lasciando l'event loop libero. L'attesa del client HTTP è già compresa nella durata dell'handler.
 
 Il log `upstream_result` e l'attributo `lab.upstream.result=ok` mostrano il risultato dimostrativo. I tempi di consegna AMQP restano distinti da questa attesa, come spiegato nella [lettura dei tempi](messaggistica.md#leggere-i-tempi). Con più codici si osservano rami fratelli e span HTTP sovrapposti, entro i limiti del worker.
 
@@ -184,7 +184,7 @@ Con coda vuota e timeout HTTP predefinito, eseguire:
 uv run --locked python -u scripts/verify_step4.py
 ```
 
-Il collaudo imposta upstream a successo dopo 500 ms, ferma il worker, pubblica sei codici incluso un duplicato e accumula almeno un secondo di backlog. Confronta quattro configurazioni:
+Il collaudo imposta upstream a successo dopo 500 ms, usa TTL a zero e accumula almeno un secondo di backlog con il worker fermo. Pubblica sei codici incluso un duplicato e confronta quattro configurazioni.
 
 | Prefetch | Concorrenza | Osservazione attesa |
 |---|---|---|
@@ -199,7 +199,7 @@ Lo script mostra i link Jaeger, conta gli handler sovrapposti e riporta attesa l
 
 ## Bloccare temporaneamente l'event loop
 
-Questa prova modifica soltanto il worker. Preservare ogni altra modifica locale e ripristinare esattamente le righe introdotte al termine.
+Usare [TTL a zero](../dev/sviluppo.md#scenario-redis) per osservare la chiamata HTTP in ogni ramo. Preservare ogni altra modifica locale e ripristinare le righe introdotte e il TTL iniziale al termine.
 
 1. In `process_check`, dopo la docstring e prima della chiamata HTTP, aggiungere `await asyncio.sleep(1)`. Ricostruire soltanto il worker con `docker compose up --build -d --no-deps worker`.
 2. Inviare `{"codes":["BLOCK-A","BLOCK-B","BLOCK-C","BLOCK-D"]}` e osservare gli span `process_check`: due lavori possono avanzare durante le attese.
@@ -210,14 +210,34 @@ Lo span HTTP client aiuta a distinguere l'attesa simulata nel worker dall'attesa
 
 ## Forzare errore HTTP e timeout
 
-Usare la procedura di [configurazione dello scenario](../dev/sviluppo.md#scenario-http-di-upstream): prima `503` con ritardo 500 ms, poi `200` con ritardo 3500 ms. Ricreare solo upstream dopo ogni modifica e attendere il suo healthcheck. Inviare una nuova richiesta all'API per ciascun caso e conservare gli identificativi.
+Impostare [TTL a zero](../dev/sviluppo.md#scenario-redis). Configurare upstream prima con `503` e ritardo di 500 ms, poi con `200` e ritardo di 3500 ms. Ricreare upstream dopo ogni modifica, attendere il suo healthcheck e conservare gli identificativi delle richieste. Seguire la [procedura per lo scenario HTTP](../dev/sviluppo.md#scenario-http-di-upstream).
 
 In entrambi i casi l'API risponde `202`, perché la pubblicazione riesce. Nel worker cercare `processing_failed` e `message_rejected` dello stesso messaggio, senza `message_acked` o ulteriori tentativi. Con `503`, il log riporta `HTTPStatusError` e lo stato HTTP; gli span client, server, handler e consumer mostrano errore. Con il ritardo superiore al timeout, compare `ReadTimeout` e falliscono gli span client, handler e consumer. Upstream può completare in seguito con `200`: attendere l'export del suo span prima di confrontare le durate.
 
-Il reject usa `requeue=False`: in assenza di DLQ quel messaggio è scartato. Ripristinare lo scenario iniziale, ricreare upstream e inviare un nuovo codice; devono ricomparire risultato valido e ack. Il timeout del client non è un retry né una garanzia che il server abbia interrotto il lavoro.
+Il reject usa `requeue=False` e il broker scarta il messaggio. Ripristinare lo scenario iniziale, ricreare upstream e inviare un nuovo codice per vedere il risultato valido e l'ack. Al termine ripristinare il TTL e ricreare il worker.
+
+## Osservare hit, miss e scadenza
+
+Usare Redis attivo, TTL di 30 secondi e upstream nello scenario predefinito. Inviare un codice nuovo, per esempio `CACHE-DEMO-1`. Appena si vede il suo ack, inviare lo stesso codice per la seconda volta. Dopo la scadenza, inviarlo una terza volta. Per controllare la scadenza, leggere il TTL dal container Redis.
+
+```sh
+docker compose exec -T redis redis-cli PTTL lab:checks:v1:CACHE-DEMO-1
+```
+
+Un valore positivo indica i millisecondi residui. Quando il comando restituisce `-2`, la chiave è assente. Aprire in Jaeger le tre trace usando i rispettivi `message_id` per trovare i log di ack e i trace ID.
+
+| Richiesta | `lab.cache.lookup` | Figli di `process_check` | Span totali |
+|---|---|---|---:|
+| Prima | `miss` | `GET` Redis, client HTTP, `SET` Redis | 8 |
+| Prima della scadenza | `hit` | `GET` Redis | 5 |
+| Dopo la scadenza | `miss` | `GET` Redis, client HTTP, `SET` Redis | 8 |
+
+Confrontare le barre dei comandi Redis e quella del client HTTP, da cui discende `GET /lookup`. Un hit mantiene la scadenza fissata dal `SET`. Due occorrenze dello stesso codice inviate insieme possono trovare entrambe la chiave assente.
+
+Il [collaudo del passo 5](../dev/sviluppo.md#collaudo-dei-servizi-in-container) automatizza la sequenza e ripete la prova con Redis fermo. La trace del fallback ha 7 span, con un `GET` Redis in errore, il percorso HTTP riuscito e l'ack correlato. Il log del guasto identifica lo span Redis. Dopo il riavvio di Redis, lo stesso worker torna a scrivere e riusare i risultati.
 
 ## Prove disponibili e passi successivi
 
 I test di integrazione coprono anche mancato instradamento, body invalido e riconsegna di un messaggio senza ack. Lo script sui container rende ripetibili le prove complete di flusso, persistenza, riconnessione e shutdown: comandi e condizioni d'uso sono in [sviluppo locale](../dev/sviluppo.md#test-e-collaudo).
 
-Il [collaudo del passo 2](../scripts/verify_step2.py) verifica trace unica, backlog e guasto del Collector. Il [passo 3](../scripts/verify_step3.py) automatizza successo, errore HTTP, timeout e recupero; il [passo 4](../scripts/verify_step4.py) batch, concorrenza e attese. Cache, retry e raccolta centralizzata dei log restano nel [piano](../dev/progetto.md).
+Il [collaudo del passo 2](../scripts/verify_step2.py) verifica trace unica, backlog e guasto del Collector. Il [passo 3](../scripts/verify_step3.py) automatizza gli scenari HTTP, il [passo 4](../scripts/verify_step4.py) batch e concorrenza, il [passo 5](../scripts/verify_step5.py) scadenza e guasto della cache. I prossimi esercizi sono nella [roadmap](../dev/progetto.md).

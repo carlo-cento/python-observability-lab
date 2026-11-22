@@ -66,12 +66,12 @@ Ogni passo aggiunge un pezzo al sistema funzionante e si chiude con una prova co
 | **2 — Trace tra processi** | SDK OpenTelemetry, Collector e Jaeger con storage in memoria. La propagazione di `traceparent` negli header AMQP viene scritta a mano; l'instrumentazione automatica di `aio-pika` resta disattivata. Si registrano gli istanti di invio, ricezione e inizio elaborazione. | Richiesta HTTP, pubblicazione e consumo compaiono nella **stessa trace**. Togliendo l'header, la trace si spezza. Fermando il worker, pubblicando e poi riavviandolo, si osserva l'attesa accumulata prima della ricezione. |
 | **3 — Dipendenza HTTP** | Servizio `upstream` con latenza ed errori riproducibili; il worker usa un client HTTP condiviso con timeout. Fino al passo 6, un errore viene registrato e il messaggio viene rifiutato senza riconsegna. | La trace mostra gli span HTTP e permette di distinguere lavoro, attesa e fallimento. Un timeout o un errore HTTP produce un esito di fallimento e lo scarto del messaggio, senza ulteriori tentativi. |
 | **4 — Più lavori insieme** | L'API accetta più codici e pubblica un messaggio per ciascuno, con `message_id` distinto. Il worker limita i messaggi in volo. | Una richiesta genera rami fratelli nella trace; variando la concorrenza si vede se gli span si susseguono o si sovrappongono. Ogni ramo resta corretto anche dopo il passaggio all'instrumentazione automatica. |
-| **5 — Cache** | Lettura Redis prima di `upstream`, scrittura delle sole risposte riuscite con TTL e indicazione di hit/miss nella trace. | Ripetere un codice evita la chiamata HTTP; dopo la scadenza del TTL, la chiamata ricompare. |
+| **5 — Cache** | Lettura Redis prima di `upstream`, scrittura delle sole risposte riuscite con TTL e span dedicati per i comandi tentati. | Ripetere un codice evita HTTP fino alla scadenza. Con Redis fermo, il worker prosegue via HTTP. |
 | **6 — Guasti e riconsegna** | Retry con limite e attesa, dead letter queue e osservazione dei messaggi riconsegnati. | Un errore transitorio viene riprovato; uno persistente termina nella DLQ senza creare un ciclo infinito. |
 | **7 — Log correlati** | Log strutturati inviati al Collector, Elasticsearch per log e storage delle trace, Grafana con il collegamento `trace_id` → Jaeger. | Si trova un log di errore in Grafana e da lì si apre la trace della stessa richiesta. |
 | **8 — Riproducibilità** | Consolidamento della CI già attiva e delle istruzioni per gli esperimenti e l'avvio con Compose. | Un checkout pulito avvia il laboratorio e riproduce i casi documentati senza passaggi impliciti. |
 
-I primi quattro incrementi applicativi sono raggiunti: il messaggio attraversa il sistema, una trace unisce i processi e raggiunge upstream, il batch genera rami fratelli con concorrenza limitata. Dal passo 4 AMQP usa l'instrumentazione automatica. Il prossimo incremento è la cache Redis del passo 5; retry, Elasticsearch e Grafana arrivano nei rispettivi passi successivi.
+Lo [stato dello sviluppo](stato.md) riporta quali incrementi sono completati e gli esiti delle verifiche.
 
 La [CI essenziale su GitHub](sviluppo.md#ci-su-github), prevista nel passo 8, è stata anticipata prima del passo 2 per verificare automaticamente i test e i controlli già disponibili. Gli altri obiettivi di riproducibilità restano nel passo 8.
 
@@ -94,6 +94,6 @@ Le prove sul sistema attuale sono nella [guida agli esperimenti](../docs/esperim
 - **Passo 2, disponibile nella guida:** rimuovere e ripristinare la propagazione di `traceparent`; fermare il worker, accumulare attesa e confrontarla con i tempi della trace; osservare il flusso con Collector spento.
 - **Passo 3, disponibile nella guida:** confrontare latenza HTTP, risposta 503 e timeout; osservare reject senza retry e recupero con una nuova richiesta.
 - **Passo 4, disponibile nella guida:** con latenza HTTP fissata e backlog, variare prefetch e concorrenza; distinguere le due attese e confrontare la sovrapposizione degli span. La guida include la modifica temporanea per osservare una chiamata bloccante sull'event loop.
-- **Passo 5:** ripetere un codice prima e dopo la scadenza del TTL, osservando cache hit, miss e chiamate a upstream.
-- **Passo 6:** forzare timeout, retry e riconsegna, seguendo il messaggio fino alla DLQ.
+- **Passo 5, disponibile nella guida:** ripetere un codice prima e dopo la scadenza, seguire gli span Redis e HTTP e verificare il recupero da un guasto Redis.
+- **Passo 6:** forzare timeout, retry e riconsegna, seguendo il messaggio fino alla DLQ. Usare TTL a zero nelle prove che devono raggiungere upstream. Con cache attiva, verificare operazioni, parent ed esiti per i tentativi effettivi.
 - **Passo 7:** trovare un log di errore in Grafana e aprire la trace corrispondente.

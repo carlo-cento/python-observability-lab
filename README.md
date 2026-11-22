@@ -4,27 +4,26 @@ Progetto didattico in Python per seguire una richiesta tra servizi e comprendern
 
 ## Stato attuale
 
-Sono completati i **passi da 0 a 4**: ambiente riproducibile, flusso HTTP → RabbitMQ → worker → upstream, batch e trace distribuita, eseguiti con Docker Compose.
+Il laboratorio include i **passi da 0 a 5** con Docker Compose: ambiente riproducibile, flusso HTTP → RabbitMQ → worker, batch, trace distribuite e cache Redis davanti a upstream.
 
 ```mermaid
 flowchart LR
     request["POST /checks<br/>codes: A, B, A"] --> api["API"]
     api --> rabbitmq["RabbitMQ"] --> worker["worker"]
-    worker --> upstream["upstream HTTP<br/>latenza ed errori controllabili"]
+    worker --> redis["Redis<br/>cache per codice"]
+    worker -->|"senza un hit valido"| upstream["upstream HTTP<br/>latenza ed errori controllabili"]
     api --> response["202 con request_id e items"]
     worker --> result["log e ack"]
 ```
 
-- L'API accetta da 1 a 20 codici con `{"codes":["A","B","A"]}` e pubblica un messaggio per posizione. Risponde `202` dopo tutte le conferme; al primo problema restituisce `503` con gli esiti parziali.
-- Il worker distingue prefetch e concorrenza, con default 4 e 2. Consulta upstream con un client HTTP condiviso, valida il risultato prima dell'ack e scarta gli errori senza retry.
+- L'API accetta da 1 a 20 codici con `{"codes":["A","B","A"]}` e pubblica un messaggio per posizione. Risponde `202` dopo aver verificato la conferma e l'instradamento di tutti i messaggi. Al primo problema restituisce `503` con gli esiti parziali.
+- Il worker distingue prefetch e concorrenza, con default 4 e 2. Un hit Redis evita la chiamata HTTP. Il worker salva i risultati validi per 30 secondi e usa upstream anche in caso di guasto della cache.
 - Sono implementati log JSON, persistenza dei messaggi in attesa, riconnessione e arresto controllato.
-- L'instrumentazione ufficiale FastAPI, aio-pika e HTTPX collega ogni ramo: un batch riuscito di N codici genera 1 + 5N span. Collector li invia a Jaeger in memoria; i log includono `trace_id` e `span_id` quando disponibili.
+- Gli span HTTP, AMQP e Redis mostrano quali dipendenze usa ogni messaggio. Collector invia le trace a Jaeger in memoria e i log JSON includono gli ID di tracing.
 - Sono disponibili test unitari, test di integrazione, lint e un collaudo dei container.
 - È attiva una [CI GitHub Actions](dev/sviluppo.md#ci-su-github) per test, controlli di qualità e build.
 
-Il risultato dimostrativo è visibile nei log e nelle trace. Gli esperimenti distinguono attesa nel broker, attesa dello slot e handler sovrapposti. Il **prossimo incremento è il passo 5**, con cache Redis.
-
-Il **15 novembre 2026** sono stati superati **124 test unitari e 12 test di integrazione con RabbitMQ reale**, controlli di qualità, build del pacchetto e collaudi dei container dei passi 1–4, incluso il controllo negativo della propagazione e il ripristino. Dettagli e limiti, insieme allo stato della CI, sono in [dev/stato.md](dev/stato.md).
+Gli [esperimenti](docs/esperimenti.md) mostrano attese, concorrenza, hit, miss e scadenza. Gli esiti dei collaudi e il prossimo incremento sono in [dev/stato.md](dev/stato.md).
 
 ## Avvio rapido
 

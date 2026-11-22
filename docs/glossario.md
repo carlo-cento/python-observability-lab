@@ -4,7 +4,7 @@
 
 Definizioni dei termini introdotti nella guida e nei documenti di sviluppo, raccolte per argomento. I nomi inglesi e gli identificativi del codice permettono di ritrovare una voce anche con la ricerca nella pagina.
 
-Il sistema attuale comprende i **passi 0–4**. Le voci indicate come **previste** spiegano concetti già citati nel [piano](../dev/progetto.md), ancora da implementare. Lo [stato dello sviluppo](../dev/stato.md) resta il riferimento per l'avanzamento.
+Il sistema attuale comprende i **passi 0–5**. Le voci indicate come **previste** spiegano concetti già citati nel [piano](../dev/progetto.md), ancora da implementare. Lo [stato dello sviluppo](../dev/stato.md) resta il riferimento per l'avanzamento.
 
 ## Indice per argomento
 
@@ -14,7 +14,7 @@ Il sistema attuale comprende i **passi 0–4**. Le voci indicate come **previste
 - [Asincronia e ciclo di vita](#asincronia-e-ciclo-di-vita)
 - [Log, identificativi e tempi](#log-identificativi-e-tempi)
 - [Tracing e osservabilità](#tracing-e-osservabilità)
-- [Cache prevista](#cache-prevista)
+- [Cache](#cache)
 - [Ambiente, container e verifiche](#ambiente-container-e-verifiche)
 - [Distinzioni da ricordare](#distinzioni-da-ricordare)
 
@@ -244,7 +244,7 @@ Il callback viene invocato alla consegna AMQP e coordina log, validazione e ack 
 
 ### Lifespan e risorsa condivisa
 
-Il lifespan è il ciclo di avvio, utilizzo e chiusura dell'applicazione FastAPI. L'API apre connessione e canale del broker nel lifespan e li riusa. Nel worker `run_worker` gestisce broker e client HTTP condivisi, chiudendoli dopo il drenaggio. Il client Redis è previsto al passo 5.
+Il lifespan è il ciclo di avvio, utilizzo e chiusura dell'applicazione FastAPI. L'API apre connessione e canale del broker nel lifespan e li riusa. Nel worker `run_worker` gestisce broker e client HTTP e Redis condivisi, chiudendoli dopo il drenaggio.
 
 ### Shutdown controllato, drain e SIGTERM
 
@@ -362,29 +362,27 @@ Libreria Python per costruire log strutturati. È citata nello stack previsto, m
 
 Le metriche sono misure numeriche osservate nel tempo, come conteggi e durate aggregate. Prometheus è uno strumento per raccoglierle e interrogarle. Il loro inserimento è facoltativo e successivo al percorso su log e trace.
 
-## Cache prevista
-
-Questi concetti entreranno nel sistema al **passo 5**. Il worker attuale consulta upstream a ogni messaggio e non usa Redis.
+## Cache
 
 ### Cache e caching
 
-Una cache conserva risultati riutilizzabili per evitare di ripetere operazioni più costose. Il caching è la strategia di lettura, popolamento e scadenza della cache. Qui saranno memorizzate solo risposte riuscite dell'upstream.
+Una cache conserva risultati riutilizzabili per evitare di ripetere operazioni più costose. Il caching è la strategia di lettura, popolamento e scadenza. Il worker memorizza soltanto i risultati upstream riusciti e validati.
 
 ### Redis e redis.asyncio
 
-Redis è il sistema di memorizzazione chiave-valore scelto per la cache. `redis.asyncio` sarà il client Python asincrono usato dal worker per accedervi.
+Redis è il sistema di memorizzazione chiave-valore usato per la cache. `redis.asyncio` è il client Python asincrono usato dal worker.
 
 ### Chiave della cache
 
-Identificativo con cui si cerca un risultato memorizzato. Nel laboratorio sarà basata sul codice consultato; forma esatta e scadenza restano da decidere. Non coincide con `message_id`, che identifica il singolo messaggio.
+Identificativo con cui si cerca un risultato memorizzato. Nel laboratorio la chiave è `lab:checks:v1:<codice-normalizzato>`. Tutti i messaggi per lo stesso codice usano la stessa chiave.
 
 ### Cache hit e cache miss
 
-Si ha un hit quando la cache contiene un risultato utilizzabile per la chiave cercata, un miss quando non lo contiene. Nel flusso previsto un hit evita la chiamata HTTP; un miss porta a consultare l'upstream.
+Si ha un hit quando la cache contiene un risultato utilizzabile per la chiave cercata, un miss quando la chiave è assente. Un hit evita la chiamata HTTP. Un miss porta a consultare upstream.
 
 ### TTL (Time To Live)
 
-Durata di validità di una voce della cache. Alla scadenza il risultato non è più riutilizzabile dalla cache e una nuova richiesta può richiedere un'altra chiamata upstream. Il valore sarà motivato dall'esercizio.
+Durata di validità di una voce della cache dalla scrittura. Il default di 30 secondi lascia il tempo di ripetere la richiesta a mano e osservare la scadenza. Vedi [cache Redis per codice](messaggistica.md#cache-redis-per-codice).
 
 ## Ambiente, container e verifiche
 
@@ -452,7 +450,7 @@ Il healthcheck è una verifica periodica dello stato di un servizio: Compose att
 
 ### Test unitario, test di integrazione e collaudo dei container
 
-I test unitari verificano comportamenti isolati; quelli di integrazione esercitano la collaborazione con RabbitMQ reale. Il collaudo dei container verifica i servizi avviati, includendo persistenza, riconnessione e shutdown. Ambito e condizioni d'uso sono in [test e collaudo](../dev/sviluppo.md#test-e-collaudo).
+I test unitari verificano comportamenti isolati. Quelli di integrazione esercitano la messaggistica con RabbitMQ e la cache con Redis, usando servizi reali. Il collaudo dei container verifica i servizi avviati, includendo persistenza, riconnessione e shutdown. Ambito e condizioni d'uso sono in [test e collaudo](../dev/sviluppo.md#test-e-collaudo).
 
 ### pytest, marker e fixture
 
@@ -468,7 +466,7 @@ Una docstring documenta un modulo, una classe o una funzione nel codice Python. 
 
 ### CI (Continuous Integration)
 
-Esecuzione automatica di controlli quando si integrano modifiche al repository. Il progetto ha attivato una [CI GitHub Actions](../dev/sviluppo.md#ci-su-github) per test unitari, controlli di qualità, build del pacchetto e test di integrazione con RabbitMQ reale. È stata anticipata rispetto al passo 8; lo [stato dello sviluppo](../dev/stato.md#ci-di-base-prima-del-passo-2) riporta le verifiche locali e la conferma dell'utente sull'esito positivo su GitHub.
+Esecuzione automatica di controlli quando si integrano modifiche al repository. La [CI GitHub Actions](../dev/sviluppo.md#ci-su-github) esegue test unitari, controlli di qualità, build del pacchetto e test di integrazione con RabbitMQ e Redis. La prima versione della CI è stata anticipata rispetto al passo 8. Lo [stato dello sviluppo](../dev/stato.md#ci-di-base-prima-del-passo-2) riporta la conferma iniziale su GitHub e le verifiche locali.
 
 ## Distinzioni da ricordare
 

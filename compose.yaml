@@ -1,7 +1,7 @@
 name: observability-lab
 
 x-runtime: &runtime
-  image: observability-lab:step4
+  image: observability-lab:step5
   build: .
   stop_grace_period: 20s
   restart: "no"
@@ -58,6 +58,20 @@ services:
     stop_grace_period: 30s
     restart: "no"
 
+  redis:
+    image: redis:8.10.3-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:${LAB_REDIS_PORT:-6379}:6379"
+    tmpfs:
+      - /data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+    restart: "no"
+
   api:
     <<: *application
     environment:
@@ -73,6 +87,9 @@ services:
       <<: *application-environment
       LAB_UPSTREAM_BASE_URL: "http://upstream:8000"
       LAB_UPSTREAM_TIMEOUT: ${LAB_UPSTREAM_TIMEOUT:-2}
+      LAB_REDIS_URL: "redis://redis:6379/0"
+      LAB_REDIS_TIMEOUT: ${LAB_REDIS_TIMEOUT:-0.25}
+      LAB_CACHE_TTL_SECONDS: ${LAB_CACHE_TTL_SECONDS:-30}
       LAB_WORKER_PREFETCH: ${LAB_WORKER_PREFETCH:-4}
       LAB_WORKER_CONCURRENCY: ${LAB_WORKER_CONCURRENCY:-2}
     depends_on:

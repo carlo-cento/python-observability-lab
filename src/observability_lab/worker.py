@@ -18,6 +18,7 @@ from aio_pika.abc import AbstractIncomingMessage
 from opentelemetry import trace
 from opentelemetry.trace import Span, TracerProvider
 
+from observability_lab.cache import ResultCache, open_result_cache
 from observability_lab.contracts import CheckRequested, CheckResult
 from observability_lab.http_client import open_http_client
 from observability_lab.logging import configure_logging, log_event
@@ -64,20 +65,37 @@ def delivery_timing(sent_at: object, received_at: int) -> dict[str, str | float]
     return timing
 
 
-async def process_check(check: CheckRequested, *, client: httpx.AsyncClient) -> None:
-    """Consulta upstream una sola volta e valida il risultato prima dell'ack.
+async def process_check(
+    check: CheckRequested,
+    *,
+    client: httpx.AsyncClient,
+    cache: ResultCache | None = None,
+) -> None:
+    """Riusa un risultato valido dalla cache oppure consulta upstream una volta.
 
-    Log e span corrente mostrano il risultato dimostrativo. Gli errori
+    Gli errori Redis lasciano proseguire il lavoro; quelli di upstream
     raggiungono il callback, che rifiuta la consegna senza riconsegna.
 
     Args:
         check: Codice validato ricevuto dal messaggio AMQP.
         client: Client condiviso, con timeout e tracing già configurati.
+        cache: Cache condivisa, quando abilitata nel worker.
 
     Raises:
         httpx.HTTPError: Errore HTTP, di rete o timeout della dipendenza.
         ValueError: JSON o risultato invalido, incluso un codice discordante.
     """
+    span = trace.get_current_span()
+    span.set_attribute("lab.code", check.code)
+    lookup = "disabled"
+    cached_result = None
+    if cache is not None:
+        lookup, cached_result = await cache.lookup(check.code)
+    span.set_attribute("lab.cache.lookup", lookup)
+    if cached_result is not None:
+        span.set_attribute("lab.cache.result", cached_result.result)
+        return
+
     response = await client.get("/lookup", params={"code": check.code})
     response.raise_for_status()
     result = CheckResult.model_validate(response.json())
@@ -85,19 +103,19 @@ async def process_check(check: CheckRequested, *, client: httpx.AsyncClient) -> 
         raise ValueError(
             "Il codice restituito da upstream non corrisponde alla richiesta"
         )
-    trace.get_current_span().set_attributes(
-        {"lab.code": result.code, "lab.upstream.result": result.result}
-    )
+    span.set_attribute("lab.upstream.result", result.result)
     log_event(
         logger, "upstream_result", "success", code=result.code, result=result.result
     )
+    if cache is not None and lookup != "error":
+        span.set_attribute("lab.cache.store", await cache.store(result))
 
 
 class Worker:
     """Coordina consumo, conferme e arresto del worker.
 
     Prefetch e semaforo limitano rispettivamente consegne senza settlement
-    e handler attivi. Il client HTTP è condiviso tra le elaborazioni.
+    e handler attivi. I client delle dipendenze sono condivisi tra le elaborazioni.
 
     Attributes:
         broker: Risorse AMQP condivise per la durata di questo worker.
@@ -300,8 +318,8 @@ async def run_worker(
     """Esegue il worker fino a una richiesta di arresto.
 
     Senza un evento fornito registra SIGINT e SIGTERM; nei test attende
-    l'evento passato. Condivide broker e client HTTP, poi chiude consumer,
-    connessione e client anche se il ciclo di esecuzione fallisce.
+    l'evento passato. Condivide broker e client HTTP e Redis, poi chiude
+    le risorse anche se il ciclo di esecuzione fallisce.
 
     Args:
         settings: Configurazione esplicita, oppure valori letti dall'ambiente.
@@ -325,10 +343,16 @@ async def run_worker(
             client = await stack.enter_async_context(
                 open_http_client(settings, tracer_provider=provider)
             )
+            tracer = provider.get_tracer(__name__)
+            cache = None
+            if settings.cache_ttl_seconds > 0:
+                cache = await stack.enter_async_context(
+                    open_result_cache(settings, tracer)
+                )
             broker = await stack.enter_async_context(
-                open_broker(settings, "worker", tracer=provider.get_tracer(__name__))
+                open_broker(settings, "worker", tracer=tracer)
             )
-            worker = Worker(broker, partial(process_check, client=client))
+            worker = Worker(broker, partial(process_check, client=client, cache=cache))
             try:
                 await worker.start()
                 await stop_event.wait()

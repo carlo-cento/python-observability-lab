@@ -5,7 +5,8 @@ import json
 import os
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -72,8 +73,17 @@ def wait_until(predicate: Callable[[], bool], description: str) -> None:
 
 def queue_state() -> dict:
     """Legge contatori e consumer dalla console HTTP senza consumare messaggi."""
-    status, body = request_json(MANAGEMENT + QUEUE, authenticated=True)
-    return body if status == 200 else {}
+    url = MANAGEMENT + QUEUE
+    # I totali interrogano la coda anche tra due campioni della console.
+    status, totals = request_json(
+        url + "?disable_stats=true&enable_queue_totals=true", authenticated=True
+    )
+    if status != 200 or not isinstance(totals, dict):
+        return {}
+    status, consumers = request_json(url + "?columns=consumers", authenticated=True)
+    if status == 200 and isinstance(consumers, dict):
+        totals.update(consumers)
+    return totals
 
 
 def wait_empty() -> None:
@@ -130,6 +140,32 @@ def wait_worker() -> None:
     wait_until(
         lambda: queue_state().get("consumers") == 1, "consumer del worker pronto"
     )
+
+
+def configure_worker(environment: dict[str, str]) -> None:
+    """Ricrea il solo worker con gli override e attende il consumer."""
+    compose(
+        "up",
+        "-d",
+        "--no-deps",
+        "--force-recreate",
+        "worker",
+        environment=environment,
+    )
+    wait_worker()
+
+
+@contextmanager
+def without_cache() -> Iterator[None]:
+    """Disattiva Redis per il collaudo e ripristina il TTL risolto da Compose."""
+    setting = "LAB_CACHE_TTL_SECONDS"
+    config = json.loads(compose("config", "--format", "json"))
+    ttl = str(config["services"]["worker"]["environment"][setting])
+    try:
+        configure_worker({setting: "0"})
+        yield
+    finally:
+        configure_worker({setting: ttl})
 
 
 def verify_persistence(recreate: bool) -> None:

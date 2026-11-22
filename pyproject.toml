@@ -16,6 +16,7 @@ dependencies = [
     "opentelemetry-sdk==1.45.1",
     "pydantic==2.13.5",
     "pydantic-settings==2.15.0",
+    "redis==8.1.0",
     "uvicorn==0.54.0",
 ]
 
@@ -37,7 +38,7 @@ required-version = ">=0.8.23"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = ["--import-mode=importlib", "--strict-config", "--strict-markers", "-m", "not integration"]
-markers = ["integration: richiede RabbitMQ avviato con Docker Compose"]
+markers = ["integration: richiede RabbitMQ e Redis avviati con Docker Compose"]
 asyncio_mode = "strict"
 asyncio_default_fixture_loop_scope = "function"
 

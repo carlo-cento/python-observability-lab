@@ -6,16 +6,15 @@ del modello; gli override seguono la precedenza di Pydantic Settings.
 
 from typing import Literal
 
-from pydantic import Field, HttpUrl, SecretStr, field_validator
+from pydantic import Field, HttpUrl, RedisDsn, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    """Raccoglie parametri AMQP, HTTP ed esportazione delle trace.
+    """Raccoglie parametri AMQP, Redis, HTTP ed esportazione delle trace.
 
     Le variabili ``LAB_`` sovrascrivono il file ``.env`` e i default.
-    I nomi della topologia non possono essere vuoti e i tempi devono
-    essere positivi. Le altre voci del file ``.env`` sono ignorate.
+    Le altre voci del file ``.env`` sono ignorate.
 
     Attributes:
         amqp_url: Indirizzo del broker, mascherato nelle rappresentazioni.
@@ -33,6 +32,9 @@ class Settings(BaseSettings):
         upstream_timeout: Timeout delle singole fasi HTTP, in secondi.
         upstream_delay_ms: Attesa simulata prima della risposta, in millisecondi.
         upstream_status_code: Stato simulato, successo 200 oppure errore 503.
+        redis_url: Indirizzo Redis, omesso dalla rappresentazione.
+        redis_timeout: Tempo massimo di ciascuna operazione Redis, in secondi.
+        cache_ttl_seconds: Durata di una voce dalla scrittura. Zero disattiva la cache.
     """
 
     model_config = SettingsConfigDict(
@@ -54,6 +56,11 @@ class Settings(BaseSettings):
     upstream_timeout: float = Field(default=2, gt=0, allow_inf_nan=False)
     upstream_delay_ms: int = Field(default=500, ge=0)
     upstream_status_code: Literal[200, 503] = 200
+    redis_url: RedisDsn = Field(
+        default=RedisDsn("redis://127.0.0.1:6379/0"), repr=False
+    )
+    redis_timeout: float = Field(default=0.25, gt=0, allow_inf_nan=False)
+    cache_ttl_seconds: int = Field(default=30, ge=0)
 
     @field_validator("upstream_status_code", mode="before")
     @classmethod

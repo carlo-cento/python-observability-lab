@@ -11,12 +11,13 @@ Questo è il riferimento operativo per avanzamento, prossimo incremento e decisi
 | 2 — Trace tra processi | SDK OpenTelemetry, Collector e Jaeger in memoria; HTTP instrumentato con FastAPI, span e propagazione AMQP manuali, tempi di consegna e log correlati |
 | 3 — Dipendenza HTTP | Upstream con latenza ed errori configurabili; client HTTP condiviso, timeout, risultato validato e trace a sei span; reject senza retry sui fallimenti |
 | 4 — Più lavori insieme | Batch da 1 a 20 codici, esiti parziali/certi/incerti, prefetch distinto dal semaforo degli handler e instrumentazione automatica aio-pika senza duplicazioni |
+| 5 — Cache | Risultati validati in Redis con TTL per codice, span per comando e fallback HTTP in caso di guasto della cache |
 
-`process_check` consulta upstream e valida il risultato prima dell'ack. Una richiesta batch produce rami distinti nella stessa trace; i log JSON su stdout riportano gli ID applicativi e di tracing quando disponibili. Prefetch 4 e concorrenza 2 separano consegne senza settlement e handler attivi. Non sono ancora configurati Redis, retry applicativi, DLQ, Elasticsearch o Grafana.
+`process_check` usa la cache oppure consulta upstream. L'ack segue un risultato valido. Una richiesta batch produce rami distinti nella stessa trace e i log JSON riportano gli ID applicativi e di tracing quando disponibili. Prefetch 4 e concorrenza 2 separano consegne senza settlement e handler attivi.
 
 ## CI di base prima del passo 2
 
-Attivo il [workflow GitHub Actions](../.github/workflows/ci.yml) per il repository `carlo-cento/python-observability-lab`: test unitari, Ruff, formattazione, docstring e build del pacchetto in un job; test di integrazione con RabbitMQ reale in un secondo job. L'ambiente usa Python 3.13 e `uv 0.13.7`, con dipendenze dal lockfile. Il broker usa la stessa configurazione Compose del laboratorio.
+Il [workflow GitHub Actions](../.github/workflows/ci.yml) esegue test unitari, Ruff, formattazione, docstring e build in un job e test di integrazione in un secondo job. Dal passo 5 l'integrazione usa RabbitMQ e Redis reali dalla configurazione Compose del laboratorio. L'ambiente usa Python 3.13 e `uv 0.13.7`, con dipendenze dal lockfile.
 
 Il workflow è configurato per push a `main`, pull request e avvio manuale. L'8 novembre 2026 l'utente ha confermato il corretto funzionamento della pipeline su GitHub: la verifica iniziale della CI è quindi conclusa. È un anticipo della CI prevista al passo 8; il [collaudo completo dei container](sviluppo.md#collaudo-dei-servizi-in-container) resta locale. I test di tracing rientrano nei job esistenti senza richiedere Collector o Jaeger in CI.
 
@@ -50,22 +51,22 @@ L'instrumentazione aio-pika `0.66b1` sostituisce span e propagazione AMQP manual
 
 Il [collaudo del passo 4](sviluppo.md#collaudo-dei-servizi-in-container) confronta quattro configurazioni su un batch di sei messaggi. La [guida](../docs/esperimenti.md#confrontare-prefetch-e-concorrenza) spiega attese, sovrapposizione e modifica temporanea bloccante. Esiti effettivi e limiti sono nel registro sotto.
 
-## Prossimo incremento: passo 5
+## Passo 5 completato
 
-Obiettivo: aggiungere la cache Redis prima della consultazione upstream.
+Redis `8.10.3-alpine` gira in memoria. Il worker condivide un client asincrono `redis==8.1.0` con un timeout di 250 ms per comando. Usa chiavi `lab:checks:v1:<codice-normalizzato>` e conserva il JSON validato per 30 secondi dalla scrittura. Un hit evita HTTP. Un guasto in lettura lascia proseguire via HTTP e salta la scrittura; un guasto in scrittura lascia riuscito un recupero HTTP valido.
 
-1. Definire chiavi per codice e TTL motivati dall'esercizio.
-2. Gestire un client Redis asincrono condiviso nel ciclo di vita del worker, con timeout espliciti.
-3. Leggere prima dell'HTTP e memorizzare soltanto risultati riusciti, rendendo hit/miss visibili nella trace.
-4. Verificare chiamata evitata prima della scadenza e nuova chiamata dopo il TTL.
+Gli span `CLIENT` di Redis sono figli diretti di `process_check`. Gli esiti della cache sono attributi dello span applicativo. I log di errore dei comandi identificano lo span Redis. Vedi [esperimenti sulla cache](../docs/esperimenti.md#osservare-hit-miss-e-scadenza).
 
-Retry, DLQ e dashboard restano nei rispettivi passi della [roadmap](progetto.md#piano-di-realizzazione).
+Compose avvia Redis con l'intero laboratorio. L'avvio mirato di API, worker e tracing è disponibile quando Redis è indisponibile. Vedi [avvio dei servizi](sviluppo.md#avvio-dei-servizi).
+
+## Prossimo incremento: passo 6
+
+Definire quali errori riprovare, con un limite e un'attesa tra i tentativi. Inviare alla DLQ i messaggi che esauriscono il budget e verificare recupero, riconsegna e fallimento persistente. Usare TTL a zero nelle prove che devono raggiungere upstream. Con cache attiva, verificare operazioni, relazioni padre–figlio ed esito per i tentativi effettivi. Vedi [roadmap](progetto.md#piano-di-realizzazione).
 
 ## Decisioni da prendere quando serviranno
 
 | Quando | Decisione |
 |---|---|
-| Passo 5 | Forma delle chiavi e TTL della cache, motivati dall'esercizio |
 | Passo 6 | Errori da riprovare, numero di tentativi e attese; idempotenza su `message_id` come esercizio facoltativo |
 | Passo 7 | Trasporto dei log: provare OTLP diretto e verificare i campi strutturati; valutare raccolta del JSON se serve |
 | Solo se utile agli esercizi | Endpoint per recuperare i risultati |
@@ -174,7 +175,7 @@ Il daemon Docker non è raggiungibile: non sono stati rieseguiti test di integra
 
 Il log GitHub Actions fornito dall'utente riporta **6 test di integrazione superati, 1 fallito e 1 errore di teardown**. Il test `test_unacked_delivery_returns_after_connection_loss` leggeva la coda subito dopo la chiusura della prima connessione: `basic.get` può rispondere `QueueEmpty` prima della riaccodatura, anche con `timeout=5`. Il messaggio rimasto in coda impediva poi la cancellazione con il vincolo predefinito `if_empty=True`.
 
-La prova ora attende la riconsegna con un consumer e timeout esplicito, conservando le verifiche su `message_id` e `redelivered` e l'ack finale. La fixture elimina le proprie risorse uniche anche in presenza di messaggi o consumer residui. Le [istruzioni di integrazione](sviluppo.md#integrazione-con-rabbitmq) spiegano la differenza tra timeout dell'operazione e attesa di un messaggio.
+La prova ora attende la riconsegna con un consumer e timeout esplicito, conservando le verifiche su `message_id` e `redelivered` e l'ack finale. La fixture elimina le proprie risorse uniche anche in presenza di messaggi o consumer residui. Le [istruzioni di integrazione](sviluppo.md#integrazione-con-rabbitmq-e-redis) spiegano la differenza tra timeout dell'operazione e attesa di un messaggio.
 
 Rieseguiti e superati `uv sync --locked`, **58 test unitari e 7 test di integrazione con RabbitMQ reale**, Ruff, formattazione e pydocstyle Google su sorgenti, test e script. Ambiente locale Windows con Python `3.13.17` e `uv 0.13.7`; usata la cache uv nel workspace e disattivata la cache pytest. Avviati Docker Desktop e RabbitMQ con attesa del healthcheck, conservando il volume del laboratorio. Validata anche la configurazione Compose.
 
@@ -293,3 +294,63 @@ Superati su Windows, con Python `3.13.17` e `uv 0.13.7`: `uv sync --locked --off
 Build Docker e collaudo `verify_step4.py` riusciti in un progetto Compose temporaneo con porte e volume dedicati. In ciascuno dei quattro scenari sono stati verificati sei ack e 31 span nella stessa trace. Con prefetch maggiore della concorrenza, l'attesa massima nel worker è stata di circa **1514 ms** per `(4,1)` e **509 ms** per `(4,2)`.
 
 Per i collaudi completi dei passi 1–3 e il controllo negativo nei container restano gli esiti del 15 novembre. La verifica del 21 novembre è locale.
+
+### 22 novembre 2026 — stesso codice in parallelo e in sequenza
+
+Eseguita la prova di riferimento prima di Redis con lo stack del passo 4, prefetch 4, concorrenza 2 e upstream configurato a 500 ms. Inviato un batch con `{"codes":["CACHE-A","CACHE-A"]}`, poi due richieste singole per `CACHE-A`, aspettando l'ack della prima prima di inviare la seconda.
+
+| Scenario | Trace in Jaeger | Chiamate `GET /lookup` | Sovrapposizione degli span upstream |
+|---|---|---:|---:|
+| Batch con due posizioni | Una trace di 11 span | 2 | 502 ms |
+| Due richieste singole dopo l'ack | Due trace di 6 span ciascuna | 2 | 0 ms |
+
+Tutte e tre le richieste hanno ricevuto `202`. Verificati quattro `message_id` distinti, ciascuno con un ack correlato alla trace. A fine prova la coda era vuota con un consumer attivo. Lo stack è rimasto in esecuzione con la configurazione iniziale.
+
+Nella trace originale gli handler del batch sono partiti a circa **102 ms** di distanza. I log confermano che erano le prime due consegne dall'avvio del worker. Ripetuti tre batch con il worker già in uso, la distanza tra gli handler è risultata di **1,5–3,3 ms**.
+
+In un processo separato con code di test, un proxy TCP sul lato worker ha misurato l'arrivo delle due consegne da RabbitMQ a meno di **0,3 ms** di distanza. Al primo accesso HTTP i callback sono partiti a **56–58 ms** di distanza, durante l'inizializzazione del client, che ha incluso circa **36 ms** di import sincrono del backend asyncio di AnyIO. Con il solo import anticipato lo scarto è sceso a **1,7–2,3 ms**. La prova riproduce un ritardo prima del callback con entrambe le consegne già arrivate. Per attribuire i 102 ms originali con la stessa precisione servirebbe una misura all'arrivo dei dati anche per quel batch. Vedi [lettura dei tempi](../docs/messaggistica.md#leggere-i-tempi).
+
+### 22 novembre 2026 — arresto del worker con consegne in corso
+
+Eseguiti due batch da quattro codici con container temporanei dell'immagine locale del passo 4, prefetch 4, concorrenza 2 e upstream a 1500 ms. I container hanno condiviso il broker e Jaeger del laboratorio usando un exchange e una coda dedicati. Per ogni batch l'API ha risposto `202` e il worker ha ricevuto `SIGTERM` subito dopo il quarto `message_received`.
+
+| Budget di arresto | Ack prima dell'uscita | Messaggi pronti a worker fermo | Riconsegne al riavvio |
+|---|---:|---:|---:|
+| 5 s | 4 | 0 | 0 |
+| 250 ms | 0 | 4 | 4 |
+
+Con 250 ms la trace mostra due handler interrotti e due callback cancellati prima di ottenere uno slot. Al riavvio tutti e quattro i messaggi avevano lo stesso `message_id` della prima consegna e `redelivered=true`, poi hanno ricevuto l'ack. In entrambi i casi il worker è uscito con codice `0`. Rimosse le risorse temporanee. Alla verifica finale i sei servizi originali erano in esecuzione e la coda principale era vuota con un consumer attivo. Vedi [riconsegna ed errori](../docs/messaggistica.md#riconsegna-ed-errori).
+
+### 22 novembre 2026 — pubblicazione parziale e ripetizione del batch
+
+Superato il [test di integrazione della pubblicazione parziale](../tests/test_integration.py) con RabbitMQ reale. In una seconda prova, tramite API in processo e topologia AMQP isolata, il binding è stato rimosso dopo il confirm di `A` nel batch `[A, B, C]`. L'API ha restituito `503` con `A` in stato `published`, `B` in stato `failed` con motivo `unroutable` e `C` in stato `not_attempted`. In coda è rimasto il solo messaggio di `A`.
+
+Ripristinato il binding, la stessa richiesta ha ricevuto `202`. Verificati in coda quattro messaggi, due per `A` e uno ciascuno per `B` e `C`. I due `A` avevano `message_id` e `request_id` distinti. Il client di prova ha letto e confermato i messaggi, poi ha rimosso coda ed exchange dedicati. Vedi [pubblicazione fallita o incerta](../docs/messaggistica.md#pubblicazione-fallita-o-incerta).
+
+### 22 novembre 2026 — implementazione e collaudo del passo 5
+
+Superati **140 test unitari** e **13 test di integrazione** con RabbitMQ e Redis reali. Superati Ruff, formattazione, pydocstyle Google, build di wheel e archivio sorgente, validazione Compose e build Docker con il lockfile. Ambiente locale Windows con Python `3.13.17` e `uv 0.13.7`. Il job GitHub Actions è stato aggiornato e le verifiche riportate qui sono locali.
+
+Lo script [verify_step5.py](../scripts/verify_step5.py) ha confermato **8 → 5 → 8 span** per tre richieste sequenziali dello stesso codice, con scadenza osservata in Redis. Con Redis fermo ha verificato **7 span**, `GET` in errore, fallback HTTP riuscito, log del guasto correlato allo span Redis e ack. Dopo il riavvio lo stesso worker è tornato a scrivere e riusare la cache.
+
+Superati i collaudi dei passi 1–4, inclusi persistenza dopo riavvio e ricreazione del broker, guasto del Collector, scenari HTTP e quattro combinazioni di prefetch e concorrenza. Con TTL a zero, ciascun batch del passo 4 ha prodotto 31 span e sei ack. Il controllo negativo ha mostrato due trace separate e il ripristino ha ricostruito la trace unica.
+
+Nei primi avvii i contatori campionati dell'API di gestione RabbitMQ erano assenti o in ritardo. Gli script ora interrogano i totali direttamente, attendono il campione dei consumer e tollerano le risposte transitorie durante il riavvio del broker. Il collaudo usa un progetto Compose temporaneo con porte e volume dedicati.
+
+### 22 novembre 2026 — correzioni della revisione del passo 5
+
+Il worker legge i valori Redis come byte. Un valore con codifica UTF-8 invalida attiva il fallback HTTP e viene sostituito quando upstream risponde con un risultato valido. In quella revisione Compose dichiarava Redis una dipendenza facoltativa del worker.
+
+Superati **140 test unitari**, **14 test di integrazione** con RabbitMQ e Redis reali, Ruff, formattazione, pydocstyle Google e validazione Compose. Il nuovo caso con `decode_responses=true` verifica sostituzione, riuso e scadenza della voce. In un progetto Compose temporaneo, con l'immagine applicativa già disponibile, l'avvio del solo worker ha incluso Redis e il worker è rimasto in esecuzione dopo lo stop di Redis. Rimosse le risorse temporanee.
+
+Il collaudo misura ora il TTL residuo subito dopo il primo ack e tiene conto del tempo trascorso dall'invio. Su uno stack Compose dedicato, con l'immagine applicativa già disponibile, `verify_step5.py` è passato con TTL di 30 s e ha misurato **29.501 ms** residui. Con il container del worker a 10 s e la configurazione risolta da Compose a 30 s, il collaudo ha rilevato **9.258 ms** e si è fermato al controllo del TTL. Rimosso lo stack temporaneo. Dopo la modifica al collaudo sono passati anche i 140 test unitari e i controlli di qualità.
+
+Nella verifica successiva, i nuovi test con un codice Unicode e un client Redis configurato in ASCII e con una chiave di tipo incompatibile hanno riprodotto entrambi i difetti. Dopo il passaggio a chiavi UTF-8 e la gestione di `WRONGTYPE` come voce invalida, sono passati **140 test unitari**, **16 test di integrazione** su RabbitMQ e Redis reali, Ruff, formattazione, pydocstyle Google e validazione Compose.
+
+Rimosso Redis dalle dipendenze di avvio del worker. Su un progetto temporaneo con Compose `5.6.1`, una porta host occupata ha impedito l'avvio di Redis. L'avvio mirato di API, worker e tracing è riuscito e una consegna ha prodotto fallback HTTP e ack con 7 span. Avviato Redis su una porta libera, lo stesso worker ha registrato un miss con scrittura e poi un hit, con 8 e 5 span. Superati anche l'avvio completo, `verify_step5.py`, **140 test unitari**, **16 test di integrazione** e i controlli di qualità. Rimossi i container e il volume del progetto temporaneo.
+
+### 22 novembre 2026 — verifica della documentazione del passo 5
+
+Allineati il requisito di instradamento del `202`, il glossario, le prove con TTL a zero e le procedure di collaudo al codice e a Compose. Controllati **185 collegamenti locali**, incluse **83 ancore**, nei 10 file Markdown.
+
+Superati **140 test unitari**, **16 test di integrazione**, Ruff, formattazione, pydocstyle Google, build di wheel e archivio sorgente e validazione Compose. Eseguiti su Windows con Python `3.13.17`, `uv 0.13.7` e Compose `5.6.1`. I test hanno usato il broker locale e un container Redis temporaneo su una porta separata, rimosso al termine. Per gli script di collaudo dei container e per GitHub Actions valgono gli esiti delle voci precedenti.

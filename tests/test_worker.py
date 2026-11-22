@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from pydantic import ValidationError
+from redis.asyncio import Redis
 
 from observability_lab import worker as worker_module
 from observability_lab.http_client import open_http_client
@@ -15,11 +16,30 @@ from observability_lab.settings import Settings
 from observability_lab.worker import Worker
 
 
+@pytest.fixture
+def redis_client(monkeypatch):
+    """Sostituisce il client Redis con un pool osservabile senza rete."""
+    client = AsyncMock(spec=Redis)
+    client.__aenter__.return_value = client
+    client.execute_command = AsyncMock(return_value=None)
+    client.set = AsyncMock(return_value=True)
+    constructor = []
+
+    def from_url(url, **options):
+        """Registra opzioni e invocazioni del costruttore nel worker."""
+        constructor.append((url, options))
+        return client
+
+    monkeypatch.setattr(Redis, "from_url", from_url)
+    return client, constructor
+
+
 @pytest.mark.asyncio
 async def test_worker_reuses_http_client_and_drains_before_closing(
-    broker, message, tracing, monkeypatch
+    broker, message, tracing, monkeypatch, redis_client
 ):
-    """Due consegne usano lo stesso client, mantenuto aperto durante il drenaggio."""
+    """Due consegne condividono entrambi i client fino alla fine del drenaggio."""
+    redis, constructor = redis_client
     registered, in_flight, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
     observed = {}
     calls = []
@@ -73,6 +93,7 @@ async def test_worker_reuses_http_client_and_drains_before_closing(
         stop.set()
         await asyncio.sleep(0)
         assert not observed["client"].is_closed
+        redis.__aexit__.assert_not_awaited()
         assert not running.done()
         finish.set()
         await asyncio.wait_for(second, timeout=1)
@@ -83,14 +104,21 @@ async def test_worker_reuses_http_client_and_drains_before_closing(
         await asyncio.wait_for(running, timeout=1)
     assert len(calls) == 2
     assert observed["client"].is_closed
+    assert redis.execute_command.await_count == redis.set.await_count == 2
+    redis.__aexit__.assert_awaited_once()
+    ((url, options),) = constructor
+    assert url == str(broker.settings.redis_url)
+    assert options["socket_connect_timeout"] == options["socket_timeout"] == 0.25
+    assert options["retry"].get_retries() == 0
 
 
 @pytest.mark.parametrize("failure", ["broker", "consumer"])
 @pytest.mark.asyncio
 async def test_startup_failure_closes_http_client(
-    broker, tracing, monkeypatch, failure
+    broker, tracing, monkeypatch, failure, redis_client
 ):
-    """Il client viene chiuso anche se l'avvio AMQP fallisce."""
+    """I client vengono chiusi anche se l'avvio AMQP fallisce."""
+    redis, _ = redis_client
     observed = {}
 
     @asynccontextmanager
@@ -118,6 +146,31 @@ async def test_startup_failure_closes_http_client(
             broker.settings, asyncio.Event(), tracer_provider=tracing[0]["worker"]
         )
     assert observed["client"].is_closed
+    redis.__aexit__.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_worker_with_zero_ttl_skips_redis(
+    broker, tracing, monkeypatch, redis_client
+):
+    """La modalità HTTP isolata avvia il consumer senza creare il client Redis."""
+    redis, constructor = redis_client
+    broker.settings.cache_ttl_seconds = 0
+
+    @asynccontextmanager
+    async def shared_broker(settings, service, *, tracer):
+        """Fornisce il broker simulato fino all'arresto."""
+        yield broker
+
+    monkeypatch.setattr(worker_module, "open_broker", shared_broker)
+    monkeypatch.setattr(worker_module, "configure_logging", lambda service: None)
+    stop = asyncio.Event()
+    stop.set()
+    await worker_module.run_worker(
+        broker.settings, stop, tracer_provider=tracing[0]["worker"]
+    )
+    assert not constructor
+    redis.__aenter__.assert_not_awaited()
 
 
 @pytest.mark.asyncio

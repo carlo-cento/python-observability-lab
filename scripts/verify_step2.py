@@ -1,7 +1,7 @@
 """Collauda trace, backlog e guasto del Collector conservando il volume AMQP.
 
-Interrompe temporaneamente worker, Collector, API e upstream. Richiede coda
-vuota, topologia e timeout predefiniti, senza altre richieste durante le prove.
+Interrompe temporaneamente worker, Collector, API e upstream. Disattiva la
+cache durante le prove e richiede coda vuota, topologia e timeout predefiniti.
 """
 
 import argparse
@@ -21,6 +21,7 @@ from verify_step1 import (
     wait_consumed,
     wait_until,
     wait_worker,
+    without_cache,
 )
 
 JAEGER = f"http://127.0.0.1:{os.getenv('LAB_JAEGER_PORT', '16686')}"
@@ -125,6 +126,7 @@ def assert_http_chain(trace: dict, processing: dict) -> tuple[dict, dict]:
         if span["service"] == "worker"
         and span["kind"] == Span.SPAN_KIND_CLIENT
         and span.get("parentSpanId") == processing["spanId"]
+        and {"http.method", "http.request.method"}.intersection(attributes(span))
     ]
     assert len(clients) == 1, trace
     client = clients[0]
@@ -245,25 +247,27 @@ def main() -> None:
     )
     arguments = parser.parse_args()
     wait_until(lambda: request_json(API + "/openapi.json")[0] == 200, "API pronta")
+    wait_worker()
     state = queue_state()
     assert state.get("messages") == 0 and state.get("consumers") == 1, state
-    if arguments.expect_disconnected:
-        disconnected_trace()
-        return
-    try:
-        connected_trace(publish("STEP2-TRACE"))
-        compose("stop", "worker")
-        message_id = publish("STEP2-BACKLOG")
-        time.sleep(5)
-        compose("start", "worker")
-        wait_worker()
-        trace = connected_trace(message_id, minimum_delay_ms=5000)
-        delay = attributes(span_named(trace, CONSUMER))["lab.delivery_latency_ms"]
-        print(f"OK backlog: {delay:.0f} ms da invio a ricezione; un messaggio")
-        collector_outage()
-        connected_trace(publish("STEP2-RESTORED"))
-    finally:
-        compose("start", "otel-collector", "upstream", "api", "worker")
+    with without_cache():
+        if arguments.expect_disconnected:
+            disconnected_trace()
+            return
+        try:
+            connected_trace(publish("STEP2-TRACE"))
+            compose("stop", "worker")
+            message_id = publish("STEP2-BACKLOG")
+            time.sleep(5)
+            compose("start", "worker")
+            wait_worker()
+            trace = connected_trace(message_id, minimum_delay_ms=5000)
+            delay = attributes(span_named(trace, CONSUMER))["lab.delivery_latency_ms"]
+            print(f"OK backlog: {delay:.0f} ms da invio a ricezione; un messaggio")
+            collector_outage()
+            connected_trace(publish("STEP2-RESTORED"))
+        finally:
+            compose("start", "otel-collector", "upstream", "api", "worker")
 
 
 if __name__ == "__main__":

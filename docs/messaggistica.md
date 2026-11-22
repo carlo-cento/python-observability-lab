@@ -94,17 +94,25 @@ Il worker usa `no_ack=False` e due limiti distinti: **prefetch 4** limita le con
 Il callback segue questa sequenza:
 
 1. L'instrumentazione apre il consumer con il contesto estratto. Il callback registra subito la ricezione ed emette `message_received`, con identificativi e flag `redelivered`.
-2. Attende uno slot, valida il body con `CheckRequested`, registra l'inizio elaborazione e chiama `process_check` dentro uno span interno; l'handler consulta upstream e valida la risposta. Rilascia lo slot prima del settlement, così un ack lento non occupa uno slot dell'handler.
+2. Attende uno slot, valida il body e chiama `process_check` dentro uno span interno. L'handler usa un risultato valido dalla cache oppure consulta upstream. Il worker rilascia lo slot prima del settlement.
 3. In caso di successo registra `message_processed`, invia l'ack e registra `message_acked`.
 4. In caso di input invalido o errore dell'handler registra `processing_failed`, invia `reject(requeue=False)` e registra `message_rejected`.
 
-`upstream_result` registra il risultato con codice e contesto di tracing; gli eventi del callback riportano anche `request_id` e `message_id`. `message_acked` indica che l'invio dell'ack è riuscito; se ack o reject falliscono durante il trasporto, il worker registra `settlement_uncertain` e non riusa il delivery tag su un nuovo canale.
+`upstream_result` registra il risultato HTTP e `cache_lookup` con esito `hit` quello riusato. Gli eventi del callback riportano anche `request_id` e `message_id`. `message_acked` indica che l'invio dell'ack è riuscito; se ack o reject falliscono durante il trasporto, il worker registra `settlement_uncertain` e non riusa il delivery tag su un nuovo canale.
 
 Lo span consumer rimane aperto fino al settlement. Gli errori di validazione, handler e settlement vengono registrati anche quando il codice li intercetta. Una cancellazione durante l'attesa dello slot o l'handler lascia la consegna senza ack/reject e marca il consumer come errore; se l'handler era iniziato, marca anche il suo span. Il contesto precedente viene ripristinato all'uscita.
 
 Allo stop non vengono accettati nuovi callback; quelli già ricevuti, inclusi quelli in attesa dello slot, vengono drenati entro il timeout. Le attività residue vengono cancellate, liberando gli slot. La chiusura della connessione permette la riconsegna dei messaggi rimasti senza settlement.
 
 Producer e consumer identificano RabbitMQ con l'attributo standard `messaging.system=rabbitmq`, utilizzabile per filtrare gli span AMQP.
+
+## Cache Redis per codice
+
+Il worker usa la chiave `lab:checks:v1:<codice-normalizzato>` codificata in UTF-8. Legge il valore come byte e valida il JSON di `CheckResult`, che deve contenere lo stesso codice. Un hit evita il passaggio HTTP. Se la voce manca o è invalida, il worker consulta upstream e salva l'eventuale risposta valida con un singolo `SET` con scadenza. Il TTL predefinito è di 30 secondi dalla scrittura. Due consegne concorrenti per lo stesso codice possono osservare entrambe un miss e avviare entrambe la consultazione.
+
+Una risposta `WRONGTYPE` segnala una voce di tipo incompatibile e consente di sostituirla dopo un risultato HTTP valido. Gli altri errori o timeout del `GET` portano a upstream e saltano la scrittura per quella consegna. Un errore del `SET` lascia riuscita l'elaborazione se upstream aveva risposto con un risultato valido. I due comandi hanno un timeout individuale e un solo tentativo.
+
+In Jaeger, `process_check` riporta `lab.cache.lookup` con uno fra `hit`, `miss`, `invalid`, `error` e `disabled`. Quando il worker tenta la scrittura compare anche `lab.cache.store` con `stored` o `error`. Un comando fallito marca il proprio span e il log `cache_lookup` o `cache_store` ne riporta lo `span_id`. Un JSON invalido viene segnalato sull'handler dopo una lettura Redis riuscita. Vedi gli [esperimenti sulla cache](esperimenti.md#osservare-hit-miss-e-scadenza).
 
 ## Consultazione HTTP e risultato
 
@@ -122,9 +130,9 @@ Un timeout di lettura significa che il client ha smesso di attendere. Upstream p
 
 Il consumer riporta `lab.sent_at`, `lab.received_at` e `lab.delivery_latency_ms`. Gli eventi `message_received`, `processing_started` e `processing_finished` separano ricezione, attesa ed elaborazione. `lab.worker_wait_ms` misura con un orologio monotono ricezione → inizio handler, includendo attesa dello slot e validazione. Gli istanti degli eventi restano UTC.
 
-Con prefetch maggiore della concorrenza una parte dell'attesa passa dal broker al worker. Con prefetch basso rimane soprattutto prima della ricezione. La durata dell'handler include l'attesa HTTP e non va sommata agli span delle sue dipendenze.
+Con prefetch maggiore della concorrenza una parte dell'attesa passa dal broker al worker. Con prefetch basso rimane soprattutto prima della ricezione. La durata dell'handler include le attese delle dipendenze. Le barre degli span Redis e HTTP mostrano la quota spesa nelle rispettive operazioni.
 
-Invio → ricezione comprende rete e attesa nel broker: **non misura isolatamente il tempo in coda**. Il confronto richiede orologi allineati; una latenza negativa viene mantenuta per rendere visibile un possibile disallineamento. `sent_at` assente, non testuale, invalido o senza fuso orario fa omettere la stima, senza impedire elaborazione e ack.
+Invio → ricezione copre anche il tempo che precede l'esecuzione del callback del consumer, oltre al passaggio nel broker e sulla rete. Se l'event loop è occupato, un messaggio già arrivato al processo può comparire più tardi nella trace. Il confronto richiede orologi allineati; una latenza negativa viene mantenuta per rendere visibile un possibile disallineamento. `sent_at` assente, non testuale, invalido o senza fuso orario fa omettere la stima, senza impedire elaborazione e ack.
 
 ## Riconsegna ed errori
 
@@ -132,7 +140,7 @@ Se il processo o la connessione si interrompono prima dell'ack, RabbitMQ può ri
 
 Un errore dell'handler segue invece la politica esplicita `requeue=False`: oggi manca una DLQ e il messaggio rifiutato viene scartato. Questa politica resta prevista fino al passo 6, quando arriveranno retry limitati e dead letter queue.
 
-La riconsegna del broker e il retry applicativo hanno cause diverse: il primo può seguire una consegna senza ack; il secondo richiede una politica di nuovi tentativi, oggi assente. La futura idempotenza su `message_id` e la cache per codice avranno inoltre scopi distinti: riconoscere un lavoro ripetuto e riusare un risultato.
+La riconsegna del broker può seguire una consegna senza ack. Il retry applicativo richiede una politica di nuovi tentativi. La cache riusa risultati per codice, mentre l'esercizio futuro di idempotenza riconoscerà i lavori ripetuti dal `message_id`.
 
 ## Leggere i log
 

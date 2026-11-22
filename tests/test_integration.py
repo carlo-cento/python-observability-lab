@@ -5,6 +5,7 @@ import json
 from contextlib import asynccontextmanager
 from functools import partial
 from unittest.mock import AsyncMock
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import aio_pika
@@ -13,9 +14,11 @@ import pytest
 import pytest_asyncio
 from opentelemetry.trace import SpanKind
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+from redis.asyncio import Redis
 
 from observability_lab import api, upstream
 from observability_lab import worker as worker_module
+from observability_lab.cache import cache_key, open_result_cache
 from observability_lab.contracts import CheckRequested
 from observability_lab.http_client import open_http_client
 from observability_lab.messaging import Broker, open_broker
@@ -60,7 +63,7 @@ async def test_real_broker_to_http_upstream(
                     tracer=tracing[0]["worker"].get_tracer("test"),
                 ) as worker_broker:
                     worker = Worker(
-                        worker_broker, partial(process_check, client=client)
+                        worker_broker, partial(process_check, client=client, cache=None)
                     )
                     await worker.start()
                     try:
@@ -84,7 +87,9 @@ async def real_broker(tracing):
     """Crea risorse uniche del test e le elimina anche se restano messaggi."""
     suffix = uuid4().hex
     settings = Settings(
-        exchange_name=f"lab.tests.{suffix}", queue_name=f"lab.tests.{suffix}.worker"
+        exchange_name=f"lab.tests.{suffix}",
+        queue_name=f"lab.tests.{suffix}.worker",
+        cache_ttl_seconds=0,
     )
     async with open_broker(
         settings, "integration-test", tracer=tracing[0]["api"].get_tracer("test")
@@ -342,7 +347,7 @@ async def test_real_batch_limits_and_remote_branches(
                 slots_busy.set()
             try:
                 await release.wait()
-                await process_check(check, client=client)
+                await process_check(check, client=client, cache=None)
             finally:
                 active -= 1
 
@@ -385,6 +390,66 @@ async def test_real_batch_limits_and_remote_branches(
         assert consumed.parent.span_id == producer.context.span_id
         assert consumed.parent.is_remote
     assert await real_broker.queue.get(fail=False, timeout=5) is None
+
+
+@pytest.mark.parametrize("scenario", ["miss", "invalid-utf8", "wrongtype", "unicode"])
+async def test_real_redis_reuses_result_until_expiry(tracing, scenario):
+    """Popola o ripara la voce Redis, poi verifica riuso e scadenza."""
+    settings = Settings(cache_ttl_seconds=2)
+    redis_url = str(settings.redis_url)
+    url_option = {
+        "invalid-utf8": "decode_responses=true",
+        "unicode": "encoding=ascii",
+    }.get(scenario)
+    if url_option is not None:
+        url = urlsplit(redis_url)
+        query = "&".join(filter(None, (url_option, url.query)))
+        settings = Settings(
+            cache_ttl_seconds=2, redis_url=url._replace(query=query).geturl()
+        )
+    prefix = "IT-CAFFÈ" if scenario == "unicode" else "IT-CACHE"
+    check = CheckRequested(code=f"{prefix}-{uuid4().hex}")
+    key = cache_key(check.code).encode("utf-8")
+    calls = []
+
+    def lookup(request):
+        """Restituisce un risultato valido e conta le richieste HTTP."""
+        calls.append(request.url.params["code"])
+        return httpx.Response(200, json={"code": check.code, "result": "ok"})
+
+    tracer = tracing[0]["worker"].get_tracer("test")
+    async with (
+        Redis.from_url(
+            redis_url, socket_timeout=1, socket_connect_timeout=1
+        ) as observer,
+        open_result_cache(settings, tracer) as cache,
+        httpx.AsyncClient(
+            base_url="http://upstream", transport=httpx.MockTransport(lookup)
+        ) as client,
+    ):
+        try:
+            if scenario == "invalid-utf8":
+                await observer.set(key, b"\xff", ex=30)
+            elif scenario == "wrongtype":
+                await observer.rpush(key, "invalid")
+            await process_check(check, client=client, cache=cache)
+            assert json.loads(await observer.get(key)) == {
+                "code": check.code,
+                "result": "ok",
+            }
+            initial_ttl = await observer.pttl(key)
+            assert 0 < initial_ttl <= 2000
+            await process_check(check, client=client, cache=cache)
+            assert calls == [check.code]
+            assert 0 < await observer.pttl(key) <= initial_ttl
+            async with asyncio.timeout(5):
+                while await observer.exists(key):
+                    await asyncio.sleep(0.05)
+            await process_check(check, client=client, cache=cache)
+            assert calls == [check.code, check.code]
+            assert await observer.pttl(key) > 0
+        finally:
+            await observer.delete(key)
 
 
 async def test_real_batch_can_be_partially_routed(
