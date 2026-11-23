@@ -130,6 +130,7 @@ def message() -> SimpleNamespace:
         redelivered=False,
         exchange="lab.checks",
         routing_key="check.requested",
+        channel=SimpleNamespace(),
         headers={},
         ack=AsyncMock(),
         reject=AsyncMock(),

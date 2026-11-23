@@ -1,7 +1,7 @@
 """Consuma messaggi AMQP con conferme manuali e arresto controllato.
 
-Il worker conferma i messaggi dopo l'elaborazione; nel passo attuale
-rifiuta gli errori senza richiedere una nuova consegna.
+Il worker riprova i guasti transitori nella stessa consegna e rifiuta
+gli errori terminali per instradarli alla dead-letter queue.
 """
 
 import asyncio
@@ -15,8 +15,10 @@ from time import monotonic_ns, time_ns
 
 import httpx
 from aio_pika.abc import AbstractIncomingMessage
+from aio_pika.exceptions import ChannelInvalidStateError
 from opentelemetry import trace
 from opentelemetry.trace import Span, TracerProvider
+from pydantic import ValidationError
 
 from observability_lab.cache import ResultCache, open_result_cache
 from observability_lab.contracts import CheckRequested, CheckResult
@@ -33,6 +35,23 @@ from observability_lab.tracing import (
 
 logger = logging.getLogger(__name__)
 Handler = Callable[[CheckRequested], Awaitable[None]]
+
+
+def _retryable_failure(error: Exception) -> bool:
+    """Riconosce gli errori transitori della consultazione HTTP."""
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code in (502, 503, 504)
+    return isinstance(
+        error, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
+    )
+
+
+def _error_fields(error: Exception) -> dict[str, str | int]:
+    """Aggiunge ai log il tipo di errore e l'eventuale stato HTTP."""
+    fields: dict[str, str | int] = {"error_type": type(error).__name__}
+    if isinstance(error, httpx.HTTPStatusError):
+        fields["http_status_code"] = error.response.status_code
+    return fields
 
 
 def delivery_timing(sent_at: object, received_at: int) -> dict[str, str | float]:
@@ -73,8 +92,8 @@ async def process_check(
 ) -> None:
     """Riusa un risultato valido dalla cache oppure consulta upstream una volta.
 
-    Gli errori Redis lasciano proseguire il lavoro; quelli di upstream
-    raggiungono il callback, che rifiuta la consegna senza riconsegna.
+    Gli errori Redis lasciano proseguire il lavoro. Quelli di upstream
+    raggiungono il callback, che decide se iniziare un nuovo tentativo.
 
     Args:
         check: Codice validato ricevuto dal messaggio AMQP.
@@ -157,15 +176,16 @@ class Worker:
             "success",
             prefetch=self.broker.settings.worker_prefetch,
             concurrency=self.broker.settings.worker_concurrency,
+            max_attempts=self.broker.settings.worker_max_attempts,
+            retry_delay_seconds=self.broker.settings.worker_retry_delay_seconds,
         )
 
     async def handle_message(self, message: AbstractIncomingMessage) -> None:
         """Valida ed elabora una consegna, poi ne comunica l'esito al broker.
 
-        Un successo produce ``ack``. Un errore di validazione o dell'handler
-        produce ``reject(requeue=False)``; senza una dead letter queue il
-        messaggio viene scartato. Se il trasporto fallisce durante ack o
-        reject, l'esito resta incerto e viene registrato nei log.
+        I tentativi applicativi condividono la consegna. Un successo produce
+        ``ack`` e un fallimento terminale ``reject(requeue=False)``. Se il
+        trasporto fallisce durante il settlement, l'esito resta incerto.
 
         Args:
             message: Consegna AMQP con body JSON e identificativi di trasporto.
@@ -219,55 +239,51 @@ class Worker:
             **timing,
         }
         log_event(logger, "message_received", "success", **fields)
+        span.set_attribute("lab.attempts", 0)
         try:
-            try:
-                async with self._slots:
-                    check = CheckRequested.model_validate_json(message.body)
-                    fields["code"] = check.code
-                    started_at = time_ns()
-                    span.add_event("processing_started", timestamp=started_at)
-                    span.set_attribute(
-                        "lab.worker_wait_ms",
-                        (monotonic_ns() - received_monotonic) / 1e6,
-                    )
-                    try:
-                        with self.broker.tracer.start_as_current_span(
-                            "process_check"
-                        ) as processing_span:
-                            try:
-                                await self.handler(check)
-                            except asyncio.CancelledError as exc:
-                                record_failure(processing_span, exc)
-                                raise
-                    finally:
-                        span.add_event("processing_finished")
-            except Exception as exc:
-                record_failure(span, exc)
-                error_fields = {"error_type": type(exc).__name__}
-                if isinstance(exc, httpx.HTTPStatusError):
-                    error_fields["http_status_code"] = exc.response.status_code
-                log_event(
-                    logger,
-                    "processing_failed",
-                    "failure",
-                    **error_fields,
-                    **fields,
-                )
-                async with asyncio.timeout(self.broker.settings.operation_timeout):
-                    await message.reject(requeue=False)
-                log_event(logger, "message_rejected", "failure", **fields)
-                span.add_event("message_rejected")
-            else:
-                log_event(logger, "message_processed", "success", **fields)
-                async with asyncio.timeout(self.broker.settings.operation_timeout):
+            failure = await self._run_attempts(
+                message, span, fields, received_monotonic
+            )
+        except ChannelInvalidStateError as exc:
+            record_failure(span, exc)
+            span.add_event(
+                "retry_interrupted",
+                attributes={
+                    "lab.attempt": fields["attempt"],
+                    "lab.retry.reason": "channel_closed",
+                },
+            )
+            log_event(
+                logger,
+                "retry_interrupted",
+                "failure",
+                reason="channel_closed",
+                **fields,
+            )
+            return
+
+        if failure is None:
+            log_event(logger, "message_processed", "success", **fields)
+        else:
+            record_failure(span, failure)
+            log_event(
+                logger,
+                "processing_failed",
+                "failure",
+                **_error_fields(failure),
+                **fields,
+            )
+
+        try:
+            async with asyncio.timeout(self.broker.settings.operation_timeout):
+                if failure is None:
                     await message.ack()
-                log_event(logger, "message_acked", "success", **fields)
-                span.add_event("message_acked")
-                span.set_attribute("lab.outcome", "success")
+                else:
+                    await message.reject(requeue=False)
         except TRANSPORT_ERRORS as exc:
             record_failure(span, exc)
             span.add_event("settlement_uncertain")
-            # Non si riusa il delivery tag su un nuovo canale: il broker riconsegnerà.
+            # Il broker può riconsegnare un messaggio rimasto senza settlement.
             log_event(
                 logger,
                 "settlement_uncertain",
@@ -275,6 +291,97 @@ class Worker:
                 error_type=type(exc).__name__,
                 **fields,
             )
+            return
+
+        if failure is None:
+            log_event(logger, "message_acked", "success", **fields)
+            span.add_event("message_acked")
+            span.set_attribute("lab.outcome", "success")
+        else:
+            log_event(logger, "message_rejected", "failure", **fields)
+            span.add_event("message_rejected")
+
+    async def _run_attempts(
+        self,
+        message: AbstractIncomingMessage,
+        consumer: Span,
+        fields: dict,
+        received_monotonic: int,
+    ) -> Exception | None:
+        """Esegue i tentativi della consegna e restituisce l'eventuale errore finale.
+
+        Lo slot limita la validazione e il lavoro applicativo. Durante
+        l'attesa tra tentativi la consegna occupa soltanto prefetch.
+
+        Args:
+            message: Consegna da validare al primo tentativo.
+            consumer: Span che copre l'intera consegna.
+            fields: Contesto dei log, aggiornato con codice e ultimo tentativo.
+            received_monotonic: Istante locale da cui misurare l'attesa iniziale.
+
+        Returns:
+            L'errore terminale, oppure ``None`` quando il lavoro riesce.
+
+        Raises:
+            ChannelInvalidStateError: Il canale originale è chiuso prima del retry.
+        """
+        settings = self.broker.settings
+        max_attempts = settings.worker_max_attempts
+        for attempt in range(1, max_attempts + 1):
+            async with self._slots:
+                if attempt == 1:
+                    try:
+                        check = CheckRequested.model_validate_json(message.body)
+                    except ValidationError as exc:
+                        return exc
+                    fields["code"] = check.code
+                    consumer.set_attribute(
+                        "lab.worker_wait_ms",
+                        (monotonic_ns() - received_monotonic) / 1e6,
+                    )
+                else:
+                    # L'accesso verifica il canale della singola consegna.
+                    _ = message.channel
+                fields["attempt"] = attempt
+                consumer.set_attribute("lab.attempts", attempt)
+                attributes = {"lab.attempt": attempt}
+                consumer.add_event("processing_started", attributes=attributes)
+                with self.broker.tracer.start_as_current_span(
+                    "process_check",
+                    attributes=attributes,
+                    record_exception=False,
+                    set_status_on_exception=False,
+                ) as processing:
+                    try:
+                        await self.handler(check)
+                    except asyncio.CancelledError as exc:
+                        record_failure(processing, exc)
+                        raise
+                    except Exception as exc:
+                        record_failure(processing, exc)
+                        failure = exc
+                    else:
+                        processing.set_attribute("lab.outcome", "success")
+                        return None
+                    finally:
+                        consumer.add_event("processing_finished", attributes=attributes)
+
+            if attempt == max_attempts or not _retryable_failure(failure):
+                return failure
+            delay = settings.worker_retry_delay_seconds * attempt
+            consumer.add_event(
+                "retry_scheduled",
+                attributes={**attributes, "lab.retry.delay_ms": delay * 1000},
+            )
+            log_event(
+                logger,
+                "retry_scheduled",
+                "failure",
+                retry_delay_ms=delay * 1000,
+                **_error_fields(failure),
+                **fields,
+            )
+            await asyncio.sleep(delay)
 
     async def stop(self) -> None:
         """Ferma nuove consegne e attende i callback già avviati.

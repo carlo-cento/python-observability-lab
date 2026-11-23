@@ -12,6 +12,7 @@ Questo è il riferimento operativo per avanzamento, prossimo incremento e decisi
 | 3 — Dipendenza HTTP | Upstream con latenza ed errori configurabili; client HTTP condiviso, timeout, risultato validato e trace a sei span; reject senza retry sui fallimenti |
 | 4 — Più lavori insieme | Batch da 1 a 20 codici, esiti parziali/certi/incerti, prefetch distinto dal semaforo degli handler e instrumentazione automatica aio-pika senza duplicazioni |
 | 5 — Cache | Risultati validati in Redis con TTL per codice, span per comando e fallback HTTP in caso di guasto della cache |
+| 6 — Guasti e riconsegna | Retry con attesa nel worker, policy RabbitMQ per la DLQ e trace per tentativo e consegna |
 
 `process_check` usa la cache oppure consulta upstream. L'ack segue un risultato valido. Una richiesta batch produce rami distinti nella stessa trace e i log JSON riportano gli ID applicativi e di tracing quando disponibili. Prefetch 4 e concorrenza 2 separano consegne senza settlement e handler attivi.
 
@@ -39,7 +40,7 @@ Upstream espone `GET /lookup?code=ABC123`, con risultato `{"code":"ABC123","resu
 
 Il worker condivide un `httpx.AsyncClient` per tutta la sua vita e lo chiude dopo il drenaggio. `httpx 0.28.1` è runtime; l'instrumentazione HTTPX `0.66b1` usa il provider del worker e un trasporto dedicato. I sei span della trace attraversano tre servizi senza modificare il provider globale. Al termine del passo 3 il contratto era ancora singolo, con prefetch uno; il passo 4 estende HTTP mantenendo invariato il messaggio AMQP.
 
-Errori HTTP, di rete, timeout e risultati invalidi producono log e span di errore, poi `reject(requeue=False)`, senza retry. Una cancellazione lascia invece la consegna senza settlement. Upstream può completare con successo dopo il timeout osservato dal worker. Configurazione e prove sono in [sviluppo locale](sviluppo.md#scenario-http-di-upstream) e negli [esperimenti](../docs/esperimenti.md#forzare-errore-http-e-timeout).
+Al passo 3 gli errori HTTP, di rete, i timeout e i risultati invalidi producevano log e span di errore, poi `reject(requeue=False)` al primo fallimento. Una cancellazione lasciava la consegna senza settlement. Upstream può completare con successo dopo il timeout osservato dal worker. [Scenari HTTP](sviluppo.md#scenario-http-di-upstream)
 
 ## Passo 4 completato
 
@@ -59,15 +60,21 @@ Gli span `CLIENT` di Redis sono figli diretti di `process_check`. Gli esiti dell
 
 Compose avvia Redis con l'intero laboratorio. L'avvio mirato di API, worker e tracing è disponibile quando Redis è indisponibile. Vedi [avvio dei servizi](sviluppo.md#avvio-dei-servizi).
 
-## Prossimo incremento: passo 6
+## Passo 6 completato
 
-Definire quali errori riprovare, con un limite e un'attesa tra i tentativi. Inviare alla DLQ i messaggi che esauriscono il budget e verificare recupero, riconsegna e fallimento persistente. Usare TTL a zero nelle prove che devono raggiungere upstream. Con cache attiva, verificare operazioni, relazioni padre–figlio ed esito per i tentativi effettivi. Vedi [roadmap](progetto.md#piano-di-realizzazione).
+Il worker usa fino a tre tentativi per consegna con attese predefinite di 250 e 500 ms. Durante l'attesa la consegna occupa prefetch e libera lo slot. La riconsegna riparte dal tentativo 1 con lo stesso `message_id` e un nuovo consumer nella trace. [Politica di retry](../docs/messaggistica.md#riconsegna-ed-errori)
+
+Compose prepara `lab.checks.worker.dlq` e applica la policy alla coda classica esistente. La DLQ raccoglie gli esiti terminali con body, identificativi e `x-death`. Il simulatore upstream può restituire `503` sulle prime richieste valide per rendere ripetibile il recupero. [Esperimenti](../docs/esperimenti.md#osservare-recupero-e-riconsegna)
+
+## Prossimo incremento — passo 7
+
+Inviare i log strutturati al Collector e verificare che mantengano gli identificativi di richiesta, messaggio e tracing. Integrare Elasticsearch per log e storage delle trace e verificare in Grafana il passaggio da un log di errore alla trace in Jaeger. [Roadmap](progetto.md#piano-di-realizzazione)
 
 ## Decisioni da prendere quando serviranno
 
 | Quando | Decisione |
 |---|---|
-| Passo 6 | Errori da riprovare, numero di tentativi e attese; idempotenza su `message_id` come esercizio facoltativo |
+| Esercizio facoltativo | Idempotenza su `message_id`, rinviata a un incremento dedicato |
 | Passo 7 | Trasporto dei log: provare OTLP diretto e verificare i campi strutturati; valutare raccolta del JSON se serve |
 | Solo se utile agli esercizi | Endpoint per recuperare i risultati |
 
@@ -354,3 +361,23 @@ Rimosso Redis dalle dipendenze di avvio del worker. Su un progetto temporaneo co
 Allineati il requisito di instradamento del `202`, il glossario, le prove con TTL a zero e le procedure di collaudo al codice e a Compose. Controllati **185 collegamenti locali**, incluse **83 ancore**, nei 10 file Markdown.
 
 Superati **140 test unitari**, **16 test di integrazione**, Ruff, formattazione, pydocstyle Google, build di wheel e archivio sorgente e validazione Compose. Eseguiti su Windows con Python `3.13.17`, `uv 0.13.7` e Compose `5.6.1`. I test hanno usato il broker locale e un container Redis temporaneo su una porta separata, rimosso al termine. Per gli script di collaudo dei container e per GitHub Actions valgono gli esiti delle voci precedenti.
+
+### 23 novembre 2026 — implementazione e collaudo del passo 6
+
+Superati **158 test unitari** e **18 test di integrazione** con RabbitMQ e Redis reali. Superati Ruff, controllo della formattazione, pydocstyle Google, build di wheel e archivio sorgente, validazione Compose e build Docker. Ambiente locale Windows con Python `3.13.17`, `uv 0.13.7` e Compose `5.6.1`.
+
+Superati i collaudi in container dei passi 1–6. Il passo 6 ha verificato il recupero al secondo tentativo con 9 span, i casi `503` e `ReadTimeout` con tre tentativi e 12 span ciascuno, e la riconsegna dopo l'interruzione del worker durante l'attesa. Con Redis attivo il recupero ha prodotto 12 span, seguiti da 5 span al successivo hit.
+
+Con RabbitMQ reale, la policy è stata applicata a una coda con un messaggio in attesa e il worker ha ritrovato lo stesso ID. Su volume nuovo, Compose ha completato l'inizializzazione, una seconda applicazione della policy è riuscita e la richiesta di prova ha ricevuto l'ack. Rimossi container, rete e volume del progetto temporaneo.
+
+### 23 novembre 2026 — verifica della policy DLQ all'avvio
+
+L'inizializzatore verifica l'instradamento della policy effettiva sulla coda di lavoro prima che Compose avvii API e worker. Con RabbitMQ reale, una policy TTL a priorità maggiore ha bloccato l'inizializzazione e il messaggio già pubblicato è rimasto in coda. Aggiunto l'instradamento alla stessa policy TTL, l'inizializzazione è riuscita e il reject ha raggiunto la DLQ con gli stessi identificativi e il body originale.
+
+Superati **158 test unitari**, **19 test di integrazione** con RabbitMQ e Redis isolati, Ruff, controllo della formattazione, pydocstyle Google, validazione Compose e build Docker. Superato anche `verify_step6.py` sullo stack Compose dedicato, con recupero, rifiuto terminale, timeout, riconsegna e cache.
+
+### 23 novembre 2026 — distinguere retry interrotto e settlement incerto
+
+Il controllo del canale prima di riprovare registra `retry_interrupted` con motivo `channel_closed` e ultimo tentativo eseguito. I test verificano il log e lo span consumer e riservano `settlement_uncertain` ai guasti durante ack o reject.
+
+Superati **159 test unitari**, **19 test di integrazione** con RabbitMQ e Redis isolati, Ruff, controllo della formattazione e pydocstyle Google. In una prova con consegna reale e callback gestito separatamente dal canale, il canale chiuso ha prodotto `retry_interrupted`. Con il callback registrato tramite aio-pika, la chiusura ha cancellato il callback. Entrambi i messaggi sono stati riconsegnati con lo stesso ID e confermati al tentativo 1 della nuova consegna.

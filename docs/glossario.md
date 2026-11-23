@@ -68,7 +68,7 @@ Pydantic definisce e valida i modelli dei dati, come `CheckRequested`. `pydantic
 
 ### Upstream e client HTTP
 
-L'upstream è il servizio HTTP da cui il worker ottiene il risultato dimostrativo della consultazione. `httpx.AsyncClient` è condiviso nel ciclo di vita del worker, con timeout per ciascuna fase HTTP. Latenza fissa e risposta `200` o `503` sono configurabili all'avvio; `/health` resta indipendente da questi guasti. Il [contratto HTTP](messaggistica.md#consultazione-http-e-risultato) descrive risposte e gestione degli errori.
+L'upstream è il servizio HTTP da cui il worker ottiene il risultato dimostrativo. Il client HTTP è condiviso nel ciclo di vita del worker. Upstream può simulare latenza, `503` persistenti o `503` per le prime richieste valide. [Contratto HTTP](messaggistica.md#consultazione-http-e-risultato)
 
 ### Timeout HTTP e ReadTimeout
 
@@ -156,7 +156,7 @@ L'ack è la conferma con cui il consumer comunica al broker di aver gestito una 
 
 ### Reject, nack e requeue
 
-`reject` e `nack` segnalano al broker una gestione negativa della consegna. `requeue` decide se rimetterla a disposizione. Oggi il worker usa `reject(requeue=False)` per input invalidi o errori dell'handler: senza DLQ, quei messaggi vengono scartati. Un confirm negativo alla pubblicazione riguarda invece il publisher.
+`reject` e `nack` segnalano al broker una gestione negativa della consegna. `requeue` decide se rimetterla a disposizione. Per un errore terminale il worker usa `reject(requeue=False)` e RabbitMQ applica la policy DLQ.
 
 ### Durable
 
@@ -184,23 +184,23 @@ Nuova consegna di un messaggio, per esempio dopo la perdita di una connessione p
 
 ### At-least-once e duplicato
 
-*At-least-once* indica una semantica in cui la consegna può ripetersi fino alla conferma, quindi il lavoro può essere eseguito più volte. Non promette un unico tentativo né il successo dell'handler. Nel laboratorio si studia la riconsegna, ma gli errori rifiutati senza requeue vengono oggi scartati.
+*At-least-once* indica una semantica in cui la consegna può ripetersi fino al settlement. Il lavoro può essere eseguito più volte se il worker si interrompe mentre la consegna è ancora aperta.
 
-### Idempotenza — esercizio facoltativo, passo 6
+### Idempotenza — esercizio facoltativo
 
 Proprietà per cui ripetere un'operazione mantiene lo stesso effetto applicativo di una singola esecuzione. Il piano propone di riconoscere il lavoro ripetuto tramite `message_id`; una nuova richiesta HTTP genera però nuovi ID. La cache per codice riusa risultati e ha uno scopo diverso.
 
-### Retry applicativo — previsto, passo 6
+### Retry applicativo
 
-Nuovo tentativo deciso dall'applicazione dopo un errore, con numero massimo e attese espliciti. Serve a gestire fallimenti transitori; non coincide con il recupero della connessione o con la riconsegna di un messaggio senza ack.
+Nuovo tentativo deciso dal worker dopo un errore transitorio. Tutti i retry condividono la stessa consegna AMQP e il suo budget. [Riconsegna ed errori](messaggistica.md#riconsegna-ed-errori)
 
 ### Errore transitorio e persistente
 
-Un errore transitorio può risolversi in un tentativo successivo, come un'indisponibilità temporanea. Un errore persistente continua a verificarsi senza un intervento o un cambiamento delle condizioni. La politica di retry dovrà evitare tentativi infiniti per entrambi.
+Un errore transitorio può risolversi in un tentativo successivo, come un'indisponibilità temporanea. Un errore persistente continua a verificarsi senza un cambiamento delle condizioni. Il budget di retry limita il lavoro nel secondo caso.
 
-### DLQ (Dead Letter Queue) — prevista, passo 6
+### DLQ (Dead Letter Queue)
 
-Coda destinata a raccogliere messaggi non più elaborabili secondo la politica adottata, per esempio dopo l'esaurimento dei retry. Deve essere configurata esplicitamente: oggi non è presente e i rifiuti con `requeue=False` vengono scartati.
+Coda che raccoglie i reject terminali. Il broker applica la policy di dead-lettering e aggiunge `x-death` al messaggio. L'header registra il motivo, la coda di origine e il numero di inoltri.
 
 ### Batch e pubblicazione parziale
 

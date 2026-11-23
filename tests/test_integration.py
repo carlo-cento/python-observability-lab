@@ -2,22 +2,24 @@
 
 import asyncio
 import json
+import re
 from contextlib import asynccontextmanager
 from functools import partial
 from unittest.mock import AsyncMock
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 import aio_pika
 import httpx
 import pytest
 import pytest_asyncio
-from opentelemetry.trace import SpanKind
+from opentelemetry.trace import SpanKind, StatusCode
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from redis.asyncio import Redis
 
 from observability_lab import api, upstream
 from observability_lab import worker as worker_module
+from observability_lab.broker_setup import configure_dead_letter_queue, open_management
 from observability_lab.cache import cache_key, open_result_cache
 from observability_lab.contracts import CheckRequested
 from observability_lab.http_client import open_http_client
@@ -29,11 +31,20 @@ from observability_lab.worker import Worker, process_check
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 
-@pytest.mark.parametrize("status", [200, 503])
+@pytest.mark.parametrize(
+    ("status", "initial_failures", "attempts"), [(200, 0, 1), (200, 1, 2), (503, 0, 3)]
+)
 async def test_real_broker_to_http_upstream(
-    real_broker, real_client, tracing, remote_asgi, monkeypatch, status
+    real_broker,
+    real_client,
+    tracing,
+    remote_asgi,
+    monkeypatch,
+    status,
+    initial_failures,
+    attempts,
 ):
-    """Il risultato HTTP determina ack o reject dopo il passaggio nel broker reale."""
+    """Il risultato HTTP determina ack, recupero o inoltro alla DLQ reale."""
     settled = asyncio.Event()
     observed = []
 
@@ -45,11 +56,18 @@ async def test_real_broker_to_http_upstream(
 
     monkeypatch.setattr(worker_module, "log_event", record_event)
     app = upstream.create_app(
-        Settings(_env_file=None, upstream_delay_ms=0, upstream_status_code=status),
+        Settings(
+            _env_file=None,
+            upstream_delay_ms=0,
+            upstream_status_code=status,
+            upstream_fail_first_requests=initial_failures,
+        ),
         tracer_provider=tracing[0]["upstream"],
     )
     response = await real_client.post("/checks", json={"codes": ["ABC123"]})
     assert response.status_code == 202
+    assert (await real_broker.queue.declare(timeout=5)).message_count == 1
+    await configure_dead_letter_queue(real_broker.settings)
     with instrument_amqp(tracing[0]["worker"]):
         async with app.router.lifespan_context(app):
             async with open_http_client(
@@ -71,15 +89,104 @@ async def test_real_broker_to_http_upstream(
                     finally:
                         await worker.stop()
     expected = "message_acked" if status == 200 else "message_rejected"
-    assert observed == [(expected, response.json()["items"][0]["message_id"])]
+    message_id = response.json()["items"][0]["message_id"]
+    assert observed == [(expected, message_id)]
     spans = tracing[1].get_finished_spans()
-    assert len(spans) == 6
+    assert len(spans) == 3 + 3 * attempts
     assert len({s.context.trace_id for s in spans}) == 1
-    http = next(s for s in spans if s.kind == SpanKind.CLIENT)
-    remote = next(s for s in spans if s.name == "GET /lookup")
-    assert remote.parent.span_id == http.context.span_id
-    assert remote.parent.is_remote
+    consumer = next(s for s in spans if s.kind == SpanKind.CONSUMER)
+    producer = next(s for s in spans if s.kind == SpanKind.PRODUCER)
+    assert consumer.parent.span_id == producer.context.span_id
+    assert consumer.attributes["lab.attempts"] == attempts
+    assert consumer.attributes["lab.outcome"] == (
+        "success" if status == 200 else "failure"
+    )
+    for index, processing in enumerate(
+        (span for span in spans if span.name == "process_check"), start=1
+    ):
+        assert processing.parent.span_id == consumer.context.span_id
+        assert processing.attributes["lab.attempt"] == index
+        failed = status == 503 or index <= initial_failures
+        assert (processing.status.status_code == StatusCode.ERROR) == failed
+        http = next(s for s in spans if s.parent == processing.context)
+        remote = next(
+            s for s in spans if s.parent and s.parent.span_id == http.context.span_id
+        )
+        assert http.kind == SpanKind.CLIENT
+        assert remote.name == "GET /lookup" and remote.parent.is_remote
+    dead_letters = await real_broker.channel.get_queue(
+        f"{real_broker.settings.queue_name}.dlq"
+    )
+    if status == 503:
+        await assert_dead_letter(
+            real_broker, message_id, response.json()["request_id"], b'{"code":"ABC123"}'
+        )
+    assert await dead_letters.get(fail=False, timeout=5) is None
     assert await real_broker.queue.get(fail=False, timeout=5) is None
+
+
+async def assert_dead_letter(
+    broker: Broker, message_id: str, request_id: str, body: bytes
+):
+    """Legge un singolo reject instradato dal broker conservando le identità."""
+    queue_name = broker.settings.queue_name
+    dead_letters = await broker.channel.get_queue(f"{queue_name}.dlq")
+    async with dead_letters.iterator(timeout=5) as messages:
+        delivery = await anext(messages)
+        assert delivery.message_id == message_id
+        assert delivery.correlation_id == request_id
+        assert delivery.body == body
+        assert delivery.delivery_mode == aio_pika.DeliveryMode.PERSISTENT
+        (death,) = delivery.headers["x-death"]
+        assert (death["queue"], death["reason"], death["count"]) == (
+            queue_name,
+            "rejected",
+            1,
+        )
+        await delivery.ack()
+    assert await dead_letters.get(fail=False, timeout=5) is None
+
+
+async def test_dlq_setup_requires_routing_in_the_active_policy(real_broker):
+    """Rileva la policy concorrente e conserva il messaggio già in coda."""
+    settings = real_broker.settings
+    policy_name = f"{settings.queue_name}.ttl"
+    async with open_management(settings) as (client, vhost):
+        policy_path = f"api/policies/{vhost}/{quote(policy_name, safe='')}"
+        policy = {
+            "pattern": f"^{re.escape(settings.queue_name)}$",
+            "definition": {"message-ttl": 600_000},
+            "priority": 20,
+            "apply-to": "queues",
+        }
+        response = await client.put(policy_path, json=policy)
+        response.raise_for_status()
+        try:
+            await real_broker.publish(
+                CheckRequested(code="ABC123"), "request-policy", "message-policy"
+            )
+            with pytest.raises(RuntimeError, match=re.escape(policy_name)):
+                await configure_dead_letter_queue(settings)
+            assert (await real_broker.queue.declare(timeout=5)).message_count == 1
+
+            policy["definition"].update(
+                {
+                    "dead-letter-exchange": "",
+                    "dead-letter-routing-key": f"{settings.queue_name}.dlq",
+                }
+            )
+            response = await client.put(policy_path, json=policy)
+            response.raise_for_status()
+            await configure_dead_letter_queue(settings)
+            delivery = await real_broker.queue.get(timeout=5)
+            assert delivery.message_id == "message-policy"
+            await delivery.reject(requeue=False)
+            await assert_dead_letter(
+                real_broker, "message-policy", "request-policy", b'{"code":"ABC123"}'
+            )
+        finally:
+            response = await client.delete(policy_path)
+            response.raise_for_status()
 
 
 @pytest_asyncio.fixture
@@ -90,6 +197,7 @@ async def real_broker(tracing):
         exchange_name=f"lab.tests.{suffix}",
         queue_name=f"lab.tests.{suffix}.worker",
         cache_ttl_seconds=0,
+        worker_retry_delay_seconds=0.01,
     )
     async with open_broker(
         settings, "integration-test", tracer=tracing[0]["api"].get_tracer("test")
@@ -104,6 +212,15 @@ async def real_broker(tracing):
                     timeout=settings.operation_timeout,
                 )
                 await broker.exchange.delete(timeout=settings.operation_timeout)
+                async with open_management(settings) as (client, vhost):
+                    queue = quote(settings.queue_name, safe="")
+                    for path in (
+                        f"api/policies/{vhost}/{queue}.dead-letter",
+                        f"api/queues/{vhost}/{queue}.dlq",
+                    ):
+                        response = await client.delete(path)
+                        if response.status_code != 404:
+                            response.raise_for_status()
 
 
 @pytest_asyncio.fixture
@@ -187,10 +304,11 @@ async def test_unroutable_publish_is_503(real_broker: Broker, real_client) -> No
     assert await real_broker.queue.get(fail=False, timeout=5) is None
 
 
-async def test_invalid_message_is_discarded(
+async def test_invalid_message_is_dead_lettered(
     real_broker: Broker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Il JSON invalido viene scartato e la coda resta vuota."""
+    """Il JSON invalido raggiunge la DLQ senza avviare un tentativo."""
+    await configure_dead_letter_queue(real_broker.settings)
     rejected = asyncio.Event()
 
     def record_event(logger, event, outcome, **fields) -> None:
@@ -201,11 +319,15 @@ async def test_invalid_message_is_discarded(
     monkeypatch.setattr(worker_module, "log_event", record_event)
     handler = AsyncMock()
     worker = Worker(real_broker, handler)
+    message_id, request_id = str(uuid4()), str(uuid4())
     await worker.start()
     try:
         await real_broker.exchange.publish(
             aio_pika.Message(
-                body=b"invalid-json", delivery_mode=aio_pika.DeliveryMode.PERSISTENT
+                body=b"invalid-json",
+                delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+                message_id=message_id,
+                correlation_id=request_id,
             ),
             routing_key=real_broker.settings.routing_key,
             mandatory=True,
@@ -215,6 +337,7 @@ async def test_invalid_message_is_discarded(
     finally:
         await worker.stop()
     handler.assert_not_awaited()
+    await assert_dead_letter(real_broker, message_id, request_id, b"invalid-json")
     assert await real_broker.queue.get(fail=False, timeout=5) is None
 
 
@@ -245,6 +368,61 @@ async def test_unacked_delivery_returns_after_connection_loss(
         assert message.message_id == message_id
         assert message.redelivered
         await message.ack()
+
+
+async def test_worker_stop_during_retry_opens_a_new_delivery(
+    real_broker, real_client, tracing, monkeypatch
+):
+    """L'arresto interrompe il backoff e la riconsegna riparte dal tentativo uno."""
+    await configure_dead_letter_queue(real_broker.settings)
+    real_broker.settings.worker_retry_delay_seconds = 60
+    real_broker.settings.shutdown_timeout = 0.1
+    retry_scheduled, acknowledged = asyncio.Event(), asyncio.Event()
+    deliveries = []
+
+    def record_event(logger, event, outcome, **fields):
+        """Distingue il backoff dalla conclusione della seconda consegna."""
+        if event == "message_received":
+            deliveries.append((fields["message_id"], fields["redelivered"]))
+        if event == "retry_scheduled":
+            retry_scheduled.set()
+        if event == "message_acked":
+            acknowledged.set()
+
+    monkeypatch.setattr(worker_module, "log_event", record_event)
+    response = await real_client.post("/checks", json={"codes": ["ABC123"]})
+    assert response.status_code == 202
+    message_id = response.json()["items"][0]["message_id"]
+    handler = AsyncMock(side_effect=[httpx.ReadTimeout("lento"), None])
+    tracer = tracing[0]["worker"].get_tracer("test")
+    with instrument_amqp(tracing[0]["worker"]):
+        for event in (retry_scheduled, acknowledged):
+            async with open_broker(
+                real_broker.settings, "integration-worker", tracer=tracer
+            ) as broker:
+                worker = Worker(broker, handler)
+                await worker.start()
+                try:
+                    await asyncio.wait_for(event.wait(), 5)
+                finally:
+                    await worker.stop()
+
+    assert handler.await_count == 2
+    assert deliveries == [(message_id, False), (message_id, True)]
+    spans = tracing[1].get_finished_spans()
+    assert len({span.context.trace_id for span in spans}) == 1
+    producer = next(span for span in spans if span.kind == SpanKind.PRODUCER)
+    consumers = [span for span in spans if span.kind == SpanKind.CONSUMER]
+    assert [span.attributes["lab.redelivered"] for span in consumers] == [False, True]
+    assert all(
+        span.parent and span.parent.span_id == producer.context.span_id
+        for span in consumers
+    )
+    attempts = [span for span in spans if span.name == "process_check"]
+    assert [span.attributes["lab.attempt"] for span in attempts] == [1, 1]
+    assert [span.parent for span in attempts] == [span.context for span in consumers]
+    dlq = await real_broker.channel.get_queue(f"{real_broker.settings.queue_name}.dlq")
+    assert await dlq.get(fail=False, timeout=5) is None
 
 
 @pytest.mark.parametrize("propagate", [True, False])

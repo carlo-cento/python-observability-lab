@@ -68,7 +68,11 @@ docker compose ps
 docker compose logs -f api worker
 ```
 
-Il primo avvio scarica immagini e dipendenze. Compose attende il healthcheck di RabbitMQ prima di avviare l'API. Il worker attende RabbitMQ e upstream. L'avvio completo include Redis e il worker apre le connessioni al primo comando. `broker_connected`, `worker_started` e, per FastAPI, `Application startup complete` segnalano che le risorse sono pronte. Interrompere il comando di lettura dei log con Ctrl+C.
+Il primo avvio scarica immagini e dipendenze. Dopo il controllo di salute di RabbitMQ, `rabbitmq-init` dichiara le code e verifica che la policy attiva sulla coda di lavoro instradi verso la DLQ. API e worker partono dopo l'uscita con codice `0` dell'inizializzatore. Il worker attende anche upstream. L'avvio completo include Redis e il worker apre le connessioni Redis al primo comando. `broker_connected`, `worker_started` e `Application startup complete` segnalano che i servizi sono pronti. Interrompere il comando di lettura dei log con Ctrl+C.
+
+Per aggiornare uno stack del passo 5, fermare API e worker con `docker compose stop api worker`, poi usare `docker compose up --build -d`. L'inizializzazione si può ripetere sulla stessa coda e sullo stesso volume, anche con messaggi in attesa. In caso di errore leggere `docker compose logs rabbitmq-init` e verificare l'accesso all'API di gestione con l'utente del broker.
+
+Se il log riporta `Policy DLQ inattiva`, controllare nella console RabbitMQ la policy attiva indicata dal messaggio. Per una policy dedicata alla coda di lavoro, aggiungere `dead-letter-exchange` con valore `""` e `dead-letter-routing-key` con il nome della DLQ indicata. Se la policy copre più code, usare una policy specifica a priorità maggiore che combini le impostazioni necessarie per la coda di lavoro e l'instradamento verso la sua DLQ. Poi rilanciare `docker compose up -d`.
 
 Se Redis è indisponibile all'avvio, selezionare i servizi del flusso applicativo e del tracing. Compose include automaticamente RabbitMQ, upstream e Jaeger.
 
@@ -112,9 +116,12 @@ Anche upstream usa l'endpoint OTLP interno; il worker riceve l'indirizzo fisso `
 | `LAB_SHUTDOWN_TIMEOUT` | `5` s | Tempo concesso al worker per fermare le consegne e drenare il lavoro |
 | `LAB_WORKER_PREFETCH` | `4` | Massimo numero di consegne senza settlement; intero fra 1 e 65535 |
 | `LAB_WORKER_CONCURRENCY` | `2` | Massimo numero di validazioni/handler attivi; intero positivo |
+| `LAB_WORKER_MAX_ATTEMPTS` | `3` | Tentativi per consegna, incluso il primo. Minimo 1 |
+| `LAB_WORKER_RETRY_DELAY_SECONDS` | `0.25` s | Attesa base positiva e finita. Si moltiplica per il numero del tentativo fallito |
 | `LAB_API_PORT` | `8000` | Porta HTTP sul computer |
 | `LAB_AMQP_PORT` | `5672` | Porta AMQP sul computer |
 | `LAB_MANAGEMENT_PORT` | `15672` | Porta della console RabbitMQ sul computer |
+| `LAB_BROKER_MANAGEMENT_URL` | `http://127.0.0.1:<LAB_MANAGEMENT_PORT>` | Base URL per l'inizializzatore della DLQ e i test. Compose usa `http://rabbitmq:15672` |
 | `LAB_OTLP_TRACES_ENDPOINT` locale | `http://127.0.0.1:4318/v1/traces` | URL HTTP completo dell'exporter; Compose usa `http://otel-collector:4318/v1/traces` |
 | `LAB_OTLP_HTTP_PORT` | `4318` | Porta OTLP pubblicata dal Collector sul computer |
 | `LAB_JAEGER_PORT` | `16686` | Porta della UI e dell'API di lettura Jaeger sul computer |
@@ -122,6 +129,7 @@ Anche upstream usa l'endpoint OTLP interno; il worker riceve l'indirizzo fisso `
 | `LAB_UPSTREAM_TIMEOUT` | `2` s | Timeout positivo e finito per ciascuna fase HTTP del worker |
 | `LAB_UPSTREAM_DELAY_MS` | `500` ms | Ritardo intero non negativo prima della risposta di consultazione |
 | `LAB_UPSTREAM_STATUS_CODE` | `200` | Risposta simulata, soltanto `200` o `503` |
+| `LAB_UPSTREAM_FAIL_FIRST_REQUESTS` | `0` | Con stato `200`, risposte `503` per le prime richieste valide dalla partenza di upstream |
 | `LAB_UPSTREAM_PORT` | `8001` | Porta HTTP di upstream pubblicata sul computer |
 | `LAB_REDIS_URL` locale | `redis://127.0.0.1:6379/0` | Indirizzo Redis dei processi locali. Compose usa `redis://redis:6379/0` |
 | `LAB_REDIS_PORT` | `6379` | Porta Redis pubblicata sul computer |
@@ -131,7 +139,7 @@ Anche upstream usa l'endpoint OTLP interno; il worker riceve l'indirizzo fisso `
 
 Se si cambiano porta AMQP o credenziali, aggiornare anche l'URL dei test locali. Per questo laboratorio usare credenziali semplici, senza caratteri riservati negli URL. Cambiare le credenziali iniziali non modifica gli utenti di un volume RabbitMQ già esistente.
 
-I nomi di exchange, coda e routing key sono definiti in `Settings`; i valori predefiniti e la topologia sono spiegati nella [guida alla messaggistica](../docs/messaggistica.md#topologia-e-contenuto-amqp). Nei processi locali si possono impostare con `LAB_EXCHANGE_NAME`, `LAB_QUEUE_NAME` e `LAB_ROUTING_KEY`. Compose attualmente non inoltra queste tre variabili: per personalizzare la topologia dei container occorre dichiararle nell'ambiente condiviso di API e worker in `compose.yaml`.
+Nei processi locali si possono impostare exchange, coda e routing key con `LAB_EXCHANGE_NAME`, `LAB_QUEUE_NAME` e `LAB_ROUTING_KEY`. Per personalizzare la topologia dei container dichiararle nell'ambiente condiviso di API, worker e `rabbitmq-init` in `compose.yaml`. Con processi Python locali, preparare la DLQ con `uv run --locked python -m observability_lab.broker_setup`. Il comando usa credenziali e virtual host di `LAB_AMQP_URL`, con un utente abilitato a dichiarare policy tramite l'API di gestione. [Topologia AMQP](../docs/messaggistica.md#topologia-e-contenuto-amqp)
 
 Compose concede 20 secondi ad API, worker e upstream per l'arresto, 30 a RabbitMQ. Il tracing configura un timeout HTTP di due secondi, che non impone una durata totale della risposta se continuano ad arrivare dati. Lo shutdown attende per cinque secondi un thread daemon dedicato; alla scadenza registra `tracing_shutdown_timeout` e consente l'uscita del processo, rinunciando alle trace residue. L'executor di asyncio esegue soltanto questa attesa limitata. Se si aumentano i timeout, adeguare anche `stop_grace_period`. I processi Python ricevono direttamente SIGTERM, senza una shell intermedia.
 
@@ -147,11 +155,12 @@ Se si cambia `LAB_OTLP_HTTP_PORT`, adeguare l'endpoint dei processi Python local
 
 I default producono una risposta `200` dopo 500 ms. Per osservare ogni scenario dal worker, impostare [il TTL a zero](#scenario-redis), così ogni consegna raggiunge upstream. Per cambiare scenario, copiare `.env.example` in `.env` se manca, poi modificare le sole voci interessate.
 
-| Prova | `LAB_UPSTREAM_STATUS_CODE` | `LAB_UPSTREAM_DELAY_MS` | Esito atteso nel worker |
-|---|---|---|---|
-| Successo | `200` | `500` | Risultato `ok`, poi ack |
-| Errore HTTP | `503` | `500` | `HTTPStatusError`, poi reject |
-| Timeout di lettura | `200` | `3500` | `ReadTimeout` con timeout predefinito di 2 s, poi reject |
+| Prova | Stato HTTP | Ritardo (ms) | Guasti iniziali | Esito con i default del worker |
+|---|---:|---:|---:|---|
+| Successo | `200` | `500` | `0` | Ack al primo tentativo |
+| Guasto transitorio | `200` | `500` | `1` | Un `HTTPStatusError`, poi ack al secondo tentativo |
+| Errore persistente | `503` | `500` | `0` | Tre `HTTPStatusError`, poi DLQ |
+| Timeout di lettura | `200` | `3500` | `0` | Tre `ReadTimeout` con timeout di 2 s, poi DLQ |
 
 Applicare il nuovo scenario ricreando soltanto upstream; `restart` non rilegge l'ambiente del container:
 
@@ -161,7 +170,7 @@ docker compose up -d --no-deps --force-recreate upstream
 
 Attendere `/health` su [localhost:8001/health](http://localhost:8001/health), quindi inviare una richiesta all'API. Le variabili già esportate nella shell prevalgono sul file `.env`. Al termine ripristinare scenario e TTL iniziali, quindi ricreare upstream e worker. Per applicare una modifica a `LAB_UPSTREAM_TIMEOUT`, ricreare il worker.
 
-Il timeout HTTP riguarda separatamente connessione, lettura, scrittura e attesa nel pool: non è una scadenza totale. Il client non effettua retry, non segue redirect e ignora proxy d'ambiente. Per interpretare un timeout con una successiva risposta upstream, leggere [consultazione HTTP](../docs/messaggistica.md#consultazione-http-e-risultato).
+Il timeout HTTP si applica separatamente a connessione, lettura, scrittura e attesa nel pool. Il client ignora redirect e proxy d'ambiente. Il worker decide se ripetere la consultazione secondo la politica di retry. [Consultazione HTTP](../docs/messaggistica.md#consultazione-http-e-risultato)
 
 ### Scenario Redis
 
@@ -183,7 +192,7 @@ uv build
 
 I test predefiniti non richiedono Docker; quelli marcati `integration` sono esclusi per default. Coprono batch validati prima di pubblicare, esiti parziali/certi/incerti, timeout, metadati, limiti concorrenti, attesa dello slot, ordine handler → ack, reject e drenaggio. Le trace usano provider locali ed exporter in memoria; le prove dei wrapper usano veri `Exchange` e `Queue`, con il solo trasporto simulato. Pubblicazione e consumo con provider diversi avvengono in fasi successive, perché l'instrumentazione aio-pika è globale al processo. Sono verificati parent, identità dei servizi, isolamento, timestamp/header invalidi, log, cancellazione e ripristino dei wrapper. Un test in sottoprocesso verifica l'uscita dopo il budget di shutdown anche con export bloccato.
 
-Le prove HTTP coprono contratto e configurazione dall'ambiente, healthcheck indipendente dallo scenario, una sola chiamata, scarto degli errori, riuso e chiusura del client. Le trace complete usano tre provider e un trasporto ASGI che isola il contesto del server: il parent deve provenire dagli header, come tra processi distinti. I timeout sono simulati esplicitamente nei test isolati; il timeout di rete reale viene verificato nei container.
+Le prove HTTP coprono contratto, guasti iniziali, riuso e chiusura del client. Il retry è verificato per tipo di errore, numero di tentativi, attese, rilascio dello slot e cancellazione. Le trace complete usano tre provider e un trasporto ASGI che estrae il parent dagli header. Il timeout di rete reale viene verificato nei container.
 
 Le prove della cache verificano hit, miss e valori invalidi, timeout e guasti dei comandi, mancata scrittura in caso di errore upstream e cancellazione senza settlement. Controllano anche il contesto dello span nei log dei guasti e la chiusura del client Redis dopo il drenaggio.
 
@@ -202,7 +211,7 @@ Entrambi installano `uv 0.13.7`, Python dalla `.python-version` e le dipendenze 
 
 Il broker e Redis riusano immagini e healthcheck di [compose.yaml](../compose.yaml). In caso di errore il job mostra i log di entrambe le dipendenze. Al termine rimuove container, rete e volume del runner temporaneo. In locale conservare il volume RabbitMQ come descritto nelle [procedure di arresto](#arresto-e-modifiche-al-codice).
 
-La build verifica il pacchetto Python. La build Docker e gli script `verify_step1.py`–`verify_step5.py` fanno parte del [collaudo locale completo](#collaudo-dei-servizi-in-container). I test batch e tracing in CI esportano in memoria. Per ogni esecuzione, verificare entrambi i job nella scheda Actions. La conferma dell'esito iniziale su GitHub è registrata nello [stato dello sviluppo](stato.md#8-novembre-2026--conferma-della-ci-su-github).
+La build verifica il pacchetto Python. La build Docker e gli script `verify_step1.py`–`verify_step6.py` fanno parte del collaudo locale completo. I test batch e tracing in CI esportano in memoria. Per ogni esecuzione, verificare entrambi i job nella scheda Actions. [Collaudo locale](#collaudo-dei-servizi-in-container) · [Prima conferma su GitHub](stato.md#8-novembre-2026--conferma-della-ci-su-github)
 
 ### Integrazione con RabbitMQ e Redis
 
@@ -211,9 +220,9 @@ docker compose up -d --wait rabbitmq redis
 uv run --locked pytest -m integration
 ```
 
-Le prove con RabbitMQ esercitano il confine HTTP dell'app in processo tramite ASGI. Usano exchange e code con nomi unici, eliminati alla fine senza modificare la coda del laboratorio. Coprono flusso fino all'ack, pubblicazione con worker fermo, mancato instradamento, body invalido e riconsegna. Due prove usano connessioni e provider separati per API e worker, verificando stessa trace e parent remoto con propagazione attiva, nuova trace nel worker senza inject.
+Le prove con RabbitMQ esercitano il confine HTTP dell'app in processo tramite ASGI. Usano le credenziali di `LAB_AMQP_URL` anche per l'API di gestione e isolano exchange, code e policy per prova. Coprono flusso fino all'ack, pubblicazione con worker fermo, mancato instradamento, body invalido in DLQ e riconsegna. Due prove usano connessioni e provider separati per verificare il parent remoto con propagazione attiva e la creazione di una seconda trace in assenza dell'header.
 
-Altre due prove collegano il broker reale all'upstream ASGI con cache disattivata e verificano sei span, parent HTTP remoto e ack/reject secondo la risposta `200` o `503`. Le prove con Redis reale usano chiavi univoche e verificano popolamento, riuso e scadenza. Coprono anche il recupero di un valore con UTF-8 invalido o tipo Redis incompatibile e l'uso di un codice Unicode con il client configurato in ASCII. Eliminano solo le chiavi di test.
+Le prove con upstream ASGI applicano la policy mentre un messaggio è già in coda e verificano successo, recupero dopo un `503` e consegna alla DLQ dopo tre `503`. Una prova ferma il worker durante l'attesa e verifica la riconsegna. Le prove con Redis reale usano chiavi univoche e verificano popolamento, riuso, scadenza e riparazione delle voci invalide.
 
 Le prove batch verificano sei messaggi, incluso un codice ripetuto, 31 span nella stessa trace, parent remoto per ogni ramo e i limiti `(prefetch=1, concorrenza=3)` e `(4,2)`. Un'altra prova rimuove il binding dopo il primo confirm: il primo messaggio resta disponibile, il secondo fallisce e il terzo non viene tentato. La collaborazione simultanea dei processi applicativi è coperta dai collaudi in container.
 
@@ -228,9 +237,10 @@ uv run --locked python -u scripts/verify_step2.py
 uv run --locked python -u scripts/verify_step3.py
 uv run --locked python -u scripts/verify_step4.py
 uv run --locked python -u scripts/verify_step5.py
+uv run --locked python -u scripts/verify_step6.py
 ```
 
-Gli script leggono da ambiente e `.env` le porte HTTP e le credenziali della console. Tutti usano API e console RabbitMQ, i passi 2–5 consultano anche Jaeger e il passo 5 interroga Redis nel container. Usare la [topologia predefinita](../docs/messaggistica.md#topologia-e-contenuto-amqp). Per i passi 1, 2 e 5 upstream deve rispondere con successo entro il timeout. Per usare uno stack dedicato, impostare `COMPOSE_PROJECT_NAME` e le porte pubblicate nella stessa shell da cui si avviano servizi e script.
+Gli script leggono da ambiente e `.env` le porte HTTP e le credenziali della console. Tutti usano API e console RabbitMQ, i passi 2–6 consultano anche Jaeger e il passo 5 interroga Redis nel container. I passi 1, 2 e 5 richiedono lo scenario di successo. Per uno stack dedicato, impostare `COMPOSE_PROJECT_NAME` e le porte pubblicate nella stessa shell da cui si avviano servizi e script. [Topologia predefinita](../docs/messaggistica.md#topologia-e-contenuto-amqp)
 
 I passi 2–4 ricreano il worker con TTL a zero per isolare HTTP e ripristinano il valore risolto da Compose al termine, anche se un'asserzione fallisce. Eseguire gli script in sequenza e senza altre richieste in corso.
 
@@ -242,11 +252,13 @@ Conserva il volume e tenta di ripristinare i servizi anche in caso di errore. Co
 
 Anche [verify_step2.py](../scripts/verify_step2.py) **interrompe temporaneamente i servizi** e richiede coda vuota, un consumer, topologia e timeout predefiniti, senza richieste concorrenti. Verifica sei span, parent e servizi tramite l'API Jaeger v3, collegamento ai log, backlog con worker fermo almeno cinque secondi, pubblicazione e ack con Collector spento, uscita di API/worker/upstream con codice zero e recupero del tracing. Non rimuove container o volume RabbitMQ. La modalità `--expect-disconnected` serve soltanto al [controllo negativo guidato](../docs/esperimenti.md#interrompere-e-ripristinare-la-propagazione).
 
-[verify_step3.py](../scripts/verify_step3.py) richiede coda vuota, un consumer e timeout HTTP di 2 s, senza richieste concorrenti. Esegue successo a 500 ms, `503` a 500 ms, timeout con ritardo di 3500 ms e recupero. Verifica settlement dello specifico messaggio, correlazione dell'errore e un solo tentativo. Ricrea il worker per impostare il TTL a zero e ricrea upstream per ciascuno scenario. Al termine ripristina entrambi con i valori iniziali della configurazione Compose. Attendere il completamento del ripristino prima di avviare un'altra prova.
+[verify_step3.py](../scripts/verify_step3.py) richiede coda di lavoro vuota, un consumer e timeout HTTP di 2 s. Verifica successo, `503` e timeout con TTL a zero e un tentativo per consegna. Controlla settlement, correlazione e arrivo dei due rifiuti in DLQ, dove i messaggi restano disponibili per l'ispezione. Ripristina worker e upstream con i valori iniziali di Compose.
 
 [verify_step4.py](../scripts/verify_step4.py) richiede coda vuota, un consumer e timeout HTTP di 2 s, senza richieste concorrenti. Imposta upstream a successo dopo 500 ms e confronta `(prefetch, concorrenza)` pari a `(1,1)`, `(4,1)`, `(4,2)` e `(2,2)`. Ogni batch contiene sei codici, incluso un duplicato, e accumula almeno un secondo di backlog con worker fermo. Verifica 31 span, ogni ramo e ack, sovrapposizione degli handler e attesa locale quando prefetch supera la concorrenza. Ricrea worker e upstream; nel `finally` ripristina i valori della configurazione Compose iniziale. Non modifica `.env` o volume e non va interrotto forzatamente durante il ripristino.
 
 [verify_step5.py](../scripts/verify_step5.py) richiede coda vuota, un consumer, Redis pronto e TTL di 30 s. Subito dopo il primo ack legge il TTL residuo con `PTTL` e lo confronta con i 30 s attesi, tenendo conto del tempo trascorso dall'invio. La misura deve concludersi entro 5 s per limitare l'incertezza. Verifica poi la sequenza miss → hit → miss, il fallback HTTP con Redis fermo e la ripresa della cache sullo stesso worker. Eseguire il collaudo su uno stack dedicato perché lo stop di Redis svuota le voci della cache.
+
+[verify_step6.py](../scripts/verify_step6.py) usa uno stack dedicato con coda di lavoro vuota, un consumer, timeout HTTP di 2 s e Redis pronto. Ricrea upstream e worker per verificare retry con recupero, `503` e timeout persistenti, arresto durante l'attesa con riconsegna e cache per tentativo. Verifica trace e log, conserva i due rifiuti nella DLQ e ripristina i valori Compose iniziali.
 
 ## Arresto e modifiche al codice
 
@@ -276,7 +288,7 @@ uv run --locked ruff format .
 2. Ogni accesso alla rete usa un client asincrono e un timeout esplicito. Connessioni e client condivisi nascono e si chiudono nel ciclo di vita del servizio.
 3. Gli eventi hanno un contratto validato. I metadati di trasporto (`message_id`, `traceparent`, timestamp di invio) viaggiano nelle proprietà o negli header AMQP.
 4. Un `202` richiede conferma e instradamento di ogni elemento: usare `mandatory` e gestire i messaggi restituiti. Fermarsi al primo problema e riportare gli esiti parziali, senza rollback o retry. L'ack del worker segue l'elaborazione riuscita; pubblicazione e consumo si verificano separatamente.
-5. Gli errori della dipendenza non entrano in cache. Fino al passo 6 gli errori applicativi producono scarto senza riconsegna; successivamente retry e DLQ avranno limiti espliciti.
+5. Salvare in cache solo risultati validi. Limitare i retry ai guasti transitori e lasciare al broker l'instradamento dei reject terminali alla DLQ.
 6. I log includono almeno servizio, evento, esito, `request_id`, `message_id`, `trace_id` e `span_id` quando disponibili.
 7. I test coprono contratti, percorso HTTP → broker → worker, propagazione del contesto e comportamento in caso di errore. Gli esperimenti di osservabilità hanno istruzioni ripetibili.
 
@@ -294,7 +306,8 @@ Le convenzioni per docstring e commenti e le regole di manutenzione dei document
 | Modifiche ai sorgenti invisibili nei container | Ricostruire l'immagine con `docker compose up --build -d` |
 | `202` senza un risultato consultabile | Seguire il `message_id` fino al settlement. Nella trace cercare `lab.upstream.result=ok` o `lab.cache.result=ok` |
 | L'handler consulta upstream anche per un codice già richiesto | Leggere `lab.cache.lookup` su `process_check` e, in caso di errore, il tipo di errore sullo span Redis |
-| Reject dopo chiamata HTTP | Cercare `processing_failed`, tipo di errore e stato HTTP; controllare scenario e timeout |
+| Reject dopo chiamata HTTP | Cercare `retry_scheduled`, `processing_failed` e lo stato HTTP. Verificare lo stesso `message_id` in DLQ |
+| `retry_interrupted` con motivo `channel_closed` | Cercare la successiva consegna dello stesso `message_id` con `redelivered=true` |
 | `503` con `confirmation_timeout` | Verificare lo `status` dell'elemento. Con `failed` il canale era ancora indisponibile. Con `unknown` il broker potrebbe aver ricevuto il messaggio: cercare il `message_id` nei log del worker |
 | Trace assenti | Log del Collector, endpoint completo `/v1/traces`, attesa dei batch e stato di Jaeger |
 | Trace API e worker separate | Header `traceparent` e iniezione mentre è corrente il producer |

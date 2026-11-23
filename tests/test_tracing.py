@@ -49,6 +49,7 @@ async def test_trace_reaches_upstream_with_remote_http_parent(
     consumer,
 ):
     """HTTP resta collegato al worker anche quando manca la propagazione AMQP."""
+    broker.settings.worker_max_attempts = 1
     response = await traced_client.post("/checks", json={"codes": ["ABC123"]})
     sent = outgoing()
     message.body, message.headers = sent.body, sent.headers.copy()

@@ -157,22 +157,31 @@ async def test_cache_command_failure(
     assert context == failed.context
 
 
-@pytest.mark.parametrize(("status", "body"), [(503, b"{}"), (200, b"{}")])
+@pytest.mark.parametrize(("status", "attempts"), [(503, 3), (200, 1)])
 @pytest.mark.asyncio
 async def test_upstream_failure_stays_uncached(
-    status, body, redis, message, tracing, cached_consumer
+    status, attempts, redis, message, tracing, cached_consumer
 ):
-    """Errori HTTP e risultati invalidi causano il reject senza scritture Redis."""
-    async with cached_consumer(status=status, body=body) as (callback, requests):
+    """Ogni tentativo consulta la cache senza scrivere errori o risultati invalidi."""
+    async with cached_consumer(status=status, body=b"{}") as (callback, requests):
         await callback(message)
-    assert len(requests) == 1
+    assert len(requests) == attempts
     redis.set.assert_not_awaited()
     message.ack.assert_not_awaited()
     message.reject.assert_awaited_once_with(requeue=False)
-    processing, commands = spans_by_operation(tracing)
-    assert processing.status.status_code == StatusCode.ERROR
-    assert processing.attributes["lab.cache.lookup"] == "miss"
-    assert commands.keys() == {"GET"}
+    spans = tracing[1].get_finished_spans()
+    processing = [span for span in spans if span.name == "process_check"]
+    commands = [
+        span for span in spans if span.attributes.get("db.system.name") == "redis"
+    ]
+    assert len(processing) == len(commands) == attempts
+    for attempt, (attempt_span, command) in enumerate(
+        zip(processing, commands, strict=True), start=1
+    ):
+        assert attempt_span.attributes["lab.attempt"] == attempt
+        assert attempt_span.status.status_code == StatusCode.ERROR
+        assert attempt_span.attributes["lab.cache.lookup"] == "miss"
+        assert command.parent.span_id == attempt_span.context.span_id
 
 
 @pytest.mark.parametrize("operation", ["get", "set"])
