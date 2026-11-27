@@ -86,7 +86,7 @@ Jaeger usa storage in memoria: riavviarlo elimina le trace. Log e trace restano 
 | [settings.py](../src/observability_lab/settings.py) | `Settings` legge la configurazione e valida nomi, timeout, prefetch e concorrenza |
 | [api.py](../src/observability_lab/api.py) | `create_app` costruisce FastAPI e configura l'instrumentazione HTTP; il lifespan gestisce broker ed export delle trace; `request_check` pubblica e traduce gli esiti in risposte HTTP |
 | [messaging.py](../src/observability_lab/messaging.py) | `build_message` serializza contratto e metadati; `declare_topology` prepara exchange, coda e binding; `open_broker` gestisce le risorse; `Broker.publish` attende conferma e instradamento |
-| [worker.py](../src/observability_lab/worker.py) | `delivery_timing` stima la latenza di consegna; `Worker.start` configura QoS e consumer; `handle_message` arricchisce il consumer automatico; `_process_delivery` attende il semaforo, valida, elabora e invia ack/reject; `stop` drena anche i callback in attesa; `run_worker` gestisce le risorse e i segnali |
+| [worker.py](../src/observability_lab/worker.py) | `delivery_timing` stima la latenza di consegna. `Worker.start` configura QoS e consumer. `handle_message` arricchisce lo span consumer. `_run_attempts` gestisce slot, validazione e tentativi. `process_check` consulta cache e upstream. `_process_delivery` osserva l'esito e invia ack o reject. `stop` drena i callback e `run_worker` gestisce risorse e segnali |
 | [logging.py](../src/observability_lab/logging.py) | `configure_logging` configura stdout; `EventFormatter` produce JSON; `log_event` aggiunge esito e campi applicativi |
 | [http_client.py](../src/observability_lab/http_client.py) | `open_http_client` gestisce client condiviso, timeout e trasporto HTTP instrumentato |
 | [cache.py](../src/observability_lab/cache.py) | `open_result_cache` gestisce il pool Redis; `ResultCache` valida le letture, scrive con TTL e traccia i comandi |
@@ -97,7 +97,7 @@ Jaeger usa storage in memoria: riavviarlo elimina le trace. Log e trace restano 
 | [verify_step3.py](../scripts/verify_step3.py) | Verifica successo, 503 e timeout con un tentativo, reject e arrivo in DLQ |
 | [verify_step4.py](../scripts/verify_step4.py) | Confronta quattro combinazioni di prefetch e concorrenza su sei messaggi e 31 span, poi ripristina worker e upstream |
 | [verify_step5.py](../scripts/verify_step5.py) | Verifica hit, miss, scadenza, fallback e ripresa della cache dopo il riavvio di Redis |
-| [broker_setup.py](../src/observability_lab/broker_setup.py) | Dichiara la DLQ e applica la policy RabbitMQ alla coda di lavoro |
+| [broker_setup.py](../src/observability_lab/broker_setup.py) | Configura la DLQ e verifica l'instradamento della policy effettiva sulla coda di lavoro |
 | [verify_step6.py](../scripts/verify_step6.py) | Verifica recupero, esaurimento, riconsegna dopo interruzione e cache per tentativo |
 
 Per leggere il codice, seguire contratti → API → messaggistica → worker, quindi i [test](../tests/). Questi ultimi mostrano anche i percorsi di errore e i limiti delle garanzie.

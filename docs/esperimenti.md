@@ -214,7 +214,9 @@ Impostare [TTL a zero](../dev/sviluppo.md#scenario-redis). Configurare upstream 
 
 In entrambi i casi l'API risponde `202`, perché la pubblicazione riesce. Con il budget predefinito, seguire tre `process_check` sotto lo stesso consumer e due `retry_scheduled`. Con `503`, il log riporta `HTTPStatusError` e lo stato HTTP. Con il ritardo superiore al timeout compare `ReadTimeout`. Upstream può completare in seguito con `200`. Attendere l'export dei suoi span prima di confrontare le durate.
 
-Alla fine cercare `processing_failed` e `message_rejected` dello stesso messaggio. Nella console RabbitMQ aprire `lab.checks.worker.dlq` e ispezionarlo con l'opzione di requeue, che conserva il messaggio in coda. Confrontare `message_id`, `correlation_id` e `x-death` con i log e la coda di origine. Il collaudo del passo 3 usa un budget di uno per isolare la durata della singola chiamata. [Collaudi in container](../dev/sviluppo.md#collaudo-dei-servizi-in-container)
+Alla fine cercare `processing_failed` e `message_rejected` dello stesso messaggio. Nella console RabbitMQ aprire `lab.checks.worker.dlq` e ispezionarlo con l'opzione di requeue, che conserva il messaggio in coda. Confrontare `message_id`, `correlation_id` e `x-death` con i log e la coda di origine.
+
+Per riprodurre il passo 3 sul checkout attuale, eseguire `uv run --locked python -u scripts/verify_step3.py`. Lo script imposta un solo tentativo per consegna e TTL a zero, verifica successo, `503` e timeout e ripristina la configurazione iniziale di worker e upstream. [Prerequisiti del collaudo](../dev/sviluppo.md#collaudo-dei-servizi-in-container)
 
 ## Osservare recupero e riconsegna
 
@@ -241,6 +243,8 @@ Un valore positivo indica i millisecondi residui. Quando il comando restituisce 
 Confrontare le barre dei comandi Redis e quella del client HTTP, da cui discende `GET /lookup`. Un hit mantiene la scadenza fissata dal `SET`. Due occorrenze dello stesso codice inviate insieme possono trovare entrambe la chiave assente.
 
 Il [collaudo del passo 5](../dev/sviluppo.md#collaudo-dei-servizi-in-container) automatizza la sequenza e ripete la prova con Redis fermo. La trace del fallback ha 7 span, con un `GET` Redis in errore, il percorso HTTP riuscito e l'ack correlato. Il log del guasto identifica lo span Redis. Dopo il riavvio di Redis, lo stesso worker torna a scrivere e riusare i risultati.
+
+Le misure degli esperimenti del 25 novembre 2026, inclusi quelli su cache mista, voci invalide e riconsegna, provengono da uno stack dedicato al commit del passo 5. [Registro degli esperimenti Redis](../dev/stato.md#25-novembre-2026--scadenza-della-cache-sul-passo-5)
 
 ## Prove disponibili e passi successivi
 

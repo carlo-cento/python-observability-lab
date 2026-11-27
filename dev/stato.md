@@ -381,3 +381,66 @@ Superati **158 test unitari**, **19 test di integrazione** con RabbitMQ e Redis 
 Il controllo del canale prima di riprovare registra `retry_interrupted` con motivo `channel_closed` e ultimo tentativo eseguito. I test verificano il log e lo span consumer e riservano `settlement_uncertain` ai guasti durante ack o reject.
 
 Superati **159 test unitari**, **19 test di integrazione** con RabbitMQ e Redis isolati, Ruff, controllo della formattazione e pydocstyle Google. In una prova con consegna reale e callback gestito separatamente dal canale, il canale chiuso ha prodotto `retry_interrupted`. Con il callback registrato tramite aio-pika, la chiusura ha cancellato il callback. Entrambi i messaggi sono stati riconsegnati con lo stesso ID e confermati al tentativo 1 della nuova consegna.
+
+### 25 novembre 2026 — scadenza della cache sul passo 5
+
+Eseguito l'[esperimento sulla scadenza Redis](../docs/esperimenti.md#osservare-hit-miss-e-scadenza) su uno stack Compose dedicato, costruito dal commit del passo 5 `db13d87`. Confermata l'immagine `observability-lab:step5` per API, worker e upstream. Con TTL di 30 s e codice nuovo `CACHE-EXP1-2AD0DD852C51`, `PTTL` è sceso da **29.723 ms** dopo il primo ack a **26.463 ms** dopo l'hit. `PEXPIRETIME` ha restituito lo stesso istante di scadenza. Dopo `PTTL=-2`, il terzo invio ha ripopolato la cache con **29.668 ms** residui dopo l'ack.
+
+Le tre richieste hanno ricevuto `202` e i messaggi hanno ricevuto un ack ciascuno. Jaeger ha mostrato miss, hit e miss con **8 → 5 → 8 span**, con una consultazione HTTP per ciascun miss. Worker e Redis sono rimasti in esecuzione. La coda di lavoro era vuota, con un consumer attivo, e lo stack dedicato è rimasto disponibile.
+
+### 25 novembre 2026 — arresto di Redis e confronto delle trace sul passo 5
+
+Completati gli esperimenti 2 e 3 sullo stack dedicato del passo 5 (`db13d87`). Con Redis fermo, il `GET` ha registrato `ConnectionError`, il log del guasto ha identificato lo span Redis e il worker ha completato via HTTP con ack. Dopo il riavvio di Redis, lo stesso worker ha prodotto un miss con scrittura e poi un hit sullo stesso codice. Verificati ID e istante di avvio del worker lungo tutta la prova di guasto e recupero.
+
+Confrontati gli span e i figli di `process_check` per cache disattivata (**6**), miss (**8**), hit (**5**) e guasto in lettura (**7**). Gli esiti `lab.cache.lookup` erano rispettivamente `disabled`, `miss`, `hit` ed `error`. Per la prova con cache disattivata è stato ricreato il solo worker con TTL a zero. Verificato il ripristino a 30 s, Redis attivo e coda di lavoro vuota con un consumer.
+
+### 25 novembre 2026 — duplicati concorrenti e guasto upstream sul passo 5
+
+Eseguiti gli esperimenti 4 e 5 sullo stack dedicato del commit `db13d87`, con prefetch 4, concorrenza 2 e TTL di 30 s. Dopo il riscaldamento del worker, due invii dello stesso codice separati dall'ack hanno prodotto un miss e un hit, con una sola chiamata a upstream. In un batch a cache vuota le due occorrenze hanno prodotto due miss e due ack nella stessa trace di 15 span. Entrambi i `GET` Redis erano terminati **502,4 ms** prima del primo `SET`. Gli span upstream si sono sovrapposti per **499,1 ms**.
+
+Con upstream a `503`, il batch con un codice in cache e uno nuovo ha ricevuto `202`. Prima dell'invio al codice in cache restavano **27.064 ms**. Quel messaggio ha avuto un hit e un ack, mentre il codice nuovo ha avuto un miss e un reject dopo una risposta HTTP `503`. Dopo `PTTL=-2`, il codice prima in cache ha prodotto a sua volta un miss e un reject. Nessuno dei due fallimenti HTTP ha scritto una chiave. Upstream è tornato a rispondere con la configurazione iniziale (`200`, 500 ms). Il worker è rimasto lo stesso e la coda di lavoro era vuota, con un consumer.
+
+### 25 novembre 2026 — Redis lento e Redis fermo sul passo 5
+
+Eseguito l'esperimento 6 sullo stack dedicato del commit `db13d87`, con timeout Redis di 250 ms, upstream a 500 ms, prefetch 4 e concorrenza 2. Dopo lo stop di Redis, la prima lettura ha trovato la connessione chiusa e ha fallito in **4,3 ms**. Con Redis attivo e comandi sospesi per 8 s, la lettura singola ha atteso la risposta per **252,9 ms** prima del fallback. Le due trace sono durate rispettivamente **512,6 ms** e **761,1 ms**.
+
+Nei batch da sei, lo span `GET` Redis ha raggiunto il timeout in entrambi gli scenari. Con Redis fermo, lo stack dell'eccezione mostra l'attesa nella risoluzione del nome durante l'apertura di nuove connessioni. Con Redis lento, mostra l'attesa della risposta all'inizializzazione delle connessioni. L'attesa locale massima è stata rispettivamente **760,6 ms** e **759,0 ms**. Entrambe le trace batch sono durate circa **2,29 s**. Tutti i 14 messaggi nei due scenari hanno completato il fallback HTTP e ricevuto l'ack. Dopo la prova lo stesso worker è tornato a scrivere in Redis e la coda di lavoro era vuota con un consumer.
+
+### 25 novembre 2026 — batch con cache fredda, mista e calda sul passo 5
+
+Eseguito l'esperimento 7 sullo stack dedicato del commit `db13d87`, con prefetch 4, concorrenza 2, TTL di 30 s e upstream a 500 ms. Usati sei codici distinti per scenario. Prima del batch misurato, `PTTL` ha confermato lo stato iniziale di tutte le chiavi. I tempi degli ack partono dall'inizio del `POST /checks` del batch misurato.
+
+| Scenario | Chiamate upstream | Ack degli hit | Ultimo ack | Attesa locale massima | Span |
+|---|---:|---:|---:|---:|---:|
+| Cache fredda | 6 | — | 1.521,3 ms | 503,8 ms | 43 |
+| Cache mista, miss prima | 3 | 511,3–512,5 ms | 1.014,3 ms | 503,5 ms | 34 |
+| Cache mista, hit prima | 3 | 3,1–6,1 ms | 1.019,2 ms | 503,6 ms | 34 |
+| Cache calda | 0 | 3,3–8,3 ms | 8,3 ms | 0,2 ms | 25 |
+
+Con i miss per primi, il primo hit ha atteso **503,5 ms** per ottenere uno slot, occupato dai primi due miss. Con gli hit per primi, tutti e tre hanno ricevuto l'ack entro **6,1 ms**. I tre miss hanno comunque richiesto due turni in entrambe le prove miste. Verificati i 24 ack dei batch misurati, ciascuno correlato al relativo span consumer. Coda vuota con un consumer al termine.
+
+### 25 novembre 2026 — recupero di voci Redis invalide sul passo 5
+
+Eseguito l'esperimento 8 sullo stack dedicato del commit `db13d87`. Preparate due chiavi temporanee con un JSON valido riferito a un altro codice e una lista Redis. Nel primo caso il `GET` è riuscito e il log `ValueError` è stato correlato a `process_check`. Nel secondo il `GET` ha registrato `WRONGTYPE` e il log `ResponseError` è stato correlato allo span del comando.
+
+Entrambe le trace di recupero hanno mostrato `lab.cache.lookup=invalid`, una chiamata HTTP riuscita e `lab.cache.store=stored`, con **8 span** e un ack ciascuna. In Redis entrambe le chiavi contenevano poi il JSON corretto come stringa, con **29.660 ms** e **29.645 ms** di TTL residuo dopo i rispettivi ack. Il secondo invio di ciascun codice ha prodotto un hit con **5 span** e un ack. A fine prova la coda era vuota con un consumer.
+
+### 25 novembre 2026 — scrittura Redis rifiutata sul passo 5
+
+Eseguito l'esperimento 9 sullo stack dedicato del commit `db13d87`. Una regola ACL temporanea ha vietato `SET` lasciando disponibile `GET`. La chiave precaricata ha prodotto un hit. Due invii dello stesso codice nuovo hanno invece prodotto due miss, due risposte HTTP `200` e due ack. In entrambe le trace da **8 span** lo span `GET` è riuscito, lo span `SET` ha registrato `NoPermissionError` e `process_check` ha riportato `lab.cache.store=error`. Verificati il log correlato a ciascuno span `SET` e l'assenza della chiave dopo ogni ack.
+
+Ripristinata e verificata la regola ACL originale. Sullo stesso worker il successivo invio ha scritto il risultato, con **29.606 ms** di TTL residuo dopo l'ack. L'invio seguente ha prodotto un hit. A fine prova la coda era vuota con un consumer.
+
+### 25 novembre 2026 — riconsegna dopo il SET e prima dell'ack sul passo 5
+
+Eseguito l'esperimento 10 sullo stack dedicato del commit `db13d87`. In entrambe le prove un worker temporaneo si è sospeso subito dopo il `SET` riuscito. Verificati il valore Redis e una consegna in attesa di ack. Dopo `SIGKILL`, RabbitMQ aveva un messaggio pronto e zero consegne senza ack. Al riavvio il worker normale ha ricevuto lo stesso `message_id` con `redelivered=true` e ha inviato l'ack.
+
+Nel primo caso, al riavvio restavano **27.924 ms** di TTL e la riconsegna ha prodotto un hit. L'unica chiamata HTTP era quella della prima consegna. Nel secondo caso, il riavvio è avvenuto dopo `PTTL=-2` e la riconsegna ha prodotto un miss, una seconda chiamata HTTP e un nuovo `SET`. Le trace includono gli span Redis e HTTP conclusi prima dell'arresto e il ramo completo della riconsegna. Rimossi worker temporanei e punto di arresto. Dopo l'ultimo ack il contatore campionato dei consumer indicava ancora zero. La verifica diretta nell'elenco dei consumer ha confermato un consumer attivo e la coda vuota.
+
+### 27 novembre 2026 — verifica di allineamento della documentazione
+
+Confrontati README, roadmap, istruzioni di sviluppo e guida con il checkout `4183b2b`, i test, il lockfile, Compose, Dockerfile, Collector e workflow CI. Confermati i passi 0–6 completati e il passo 7 come prossimo incremento. Precisati il requisito di instradamento del `202`, le funzioni che gestiscono retry e DLQ e il comando per il collaudo HTTP a un solo tentativo. La guida rimanda al registro delle prove Redis eseguite sul passo 5.
+
+Superati `uv sync --locked`, **159 test unitari**, Ruff, controllo della formattazione e pydocstyle Google, con Python `3.13.17` e `uv 0.13.7`. Superate anche la build del pacchetto con cache locale in modalità offline, la validazione Compose e la verifica dei collegamenti e delle ancore nei 10 file Markdown versionati.
+
+Raccolti **19 casi di integrazione**. Il daemon Docker non era raggiungibile durante la verifica, quindi per l'esecuzione dei test di integrazione, la build Docker e i collaudi in container valgono gli esiti precedenti. Lo stato della CI su GitHub resta quello registrato nelle voci precedenti.
