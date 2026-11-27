@@ -36,9 +36,10 @@ flowchart TB
     exchange["Exchange topic durable<br/>lab.checks"]
     queue["Coda classic durable<br/>lab.checks.worker"]
     exchange -->|"Binding esplicito<br/>routing key: check.requested"| queue
+    queue -->|"reject terminale<br/>exchange predefinito"| dlq["Coda classic durable<br/>lab.checks.worker.dlq"]
 ```
 
-Si pubblica sull'exchange; il binding determina l'instradamento alla coda; il worker consuma dalla coda. API e worker dichiarano la stessa topologia. La dichiara anche l'API per poter pubblicare con il worker fermo.
+Il binding instrada le pubblicazioni dall'exchange alla coda di lavoro. API e worker dichiarano entrambi quella topologia, così l'API può pubblicare con il worker fermo. Prima dell'avvio, `rabbitmq-init` prepara le code e verifica che la policy attiva sulla coda di lavoro instradi verso la DLQ. Una policy concorrente con un instradamento incompatibile interrompe l'inizializzazione. [Avvio e risoluzione dei conflitti](../dev/sviluppo.md#avvio-dei-servizi)
 
 | Parte del messaggio | Contenuto |
 |---|---|
@@ -94,13 +95,13 @@ Il worker usa `no_ack=False` e due limiti distinti: **prefetch 4** limita le con
 Il callback segue questa sequenza:
 
 1. L'instrumentazione apre il consumer con il contesto estratto. Il callback registra subito la ricezione ed emette `message_received`, con identificativi e flag `redelivered`.
-2. Attende uno slot, valida il body e chiama `process_check` dentro uno span interno. L'handler usa un risultato valido dalla cache oppure consulta upstream. Il worker rilascia lo slot prima del settlement.
+2. Attende uno slot e valida il body. Ogni tentativo esegue `process_check` dentro il proprio span interno, con cache e HTTP secondo necessità. Il worker rilascia lo slot prima dell'attesa di retry o del settlement.
 3. In caso di successo registra `message_processed`, invia l'ack e registra `message_acked`.
-4. In caso di input invalido o errore dell'handler registra `processing_failed`, invia `reject(requeue=False)` e registra `message_rejected`.
+4. Per un fallimento terminale registra `processing_failed`, invia `reject(requeue=False)` e registra `message_rejected`. RabbitMQ applica la policy DLQ al reject.
 
 `upstream_result` registra il risultato HTTP e `cache_lookup` con esito `hit` quello riusato. Gli eventi del callback riportano anche `request_id` e `message_id`. `message_acked` indica che l'invio dell'ack è riuscito; se ack o reject falliscono durante il trasporto, il worker registra `settlement_uncertain` e non riusa il delivery tag su un nuovo canale.
 
-Lo span consumer rimane aperto fino al settlement. Gli errori di validazione, handler e settlement vengono registrati anche quando il codice li intercetta. Una cancellazione durante l'attesa dello slot o l'handler lascia la consegna senza ack/reject e marca il consumer come errore; se l'handler era iniziato, marca anche il suo span. Il contesto precedente viene ripristinato all'uscita.
+Lo span consumer rimane aperto fino al settlement. Gli errori di ogni handler compaiono sullo span del tentativo. Sul consumer compaiono gli errori terminali, i guasti di settlement e le cancellazioni. Una cancellazione durante lo slot, il lavoro o l'attesa di retry lascia la consegna senza settlement e marca anche l'eventuale span di tentativo ancora aperto. Il contesto precedente viene ripristinato all'uscita.
 
 Allo stop non vengono accettati nuovi callback; quelli già ricevuti, inclusi quelli in attesa dello slot, vengono drenati entro il timeout. Le attività residue vengono cancellate, liberando gli slot. La chiusura della connessione permette la riconsegna dei messaggi rimasti senza settlement.
 
@@ -110,7 +111,7 @@ Producer e consumer identificano RabbitMQ con l'attributo standard `messaging.sy
 
 Il worker usa la chiave `lab:checks:v1:<codice-normalizzato>` codificata in UTF-8. Legge il valore come byte e valida il JSON di `CheckResult`, che deve contenere lo stesso codice. Un hit evita il passaggio HTTP. Se la voce manca o è invalida, il worker consulta upstream e salva l'eventuale risposta valida con un singolo `SET` con scadenza. Il TTL predefinito è di 30 secondi dalla scrittura. Due consegne concorrenti per lo stesso codice possono osservare entrambe un miss e avviare entrambe la consultazione.
 
-Una risposta `WRONGTYPE` segnala una voce di tipo incompatibile e consente di sostituirla dopo un risultato HTTP valido. Gli altri errori o timeout del `GET` portano a upstream e saltano la scrittura per quella consegna. Un errore del `SET` lascia riuscita l'elaborazione se upstream aveva risposto con un risultato valido. I due comandi hanno un timeout individuale e un solo tentativo.
+Una risposta `WRONGTYPE` segnala una voce di tipo incompatibile e consente di sostituirla dopo un risultato HTTP valido. Gli altri errori o timeout del `GET` portano a upstream e saltano la scrittura per quel tentativo. Un errore del `SET` lascia riuscita l'elaborazione se upstream aveva risposto con un risultato valido. I due comandi hanno un timeout individuale e vengono eseguiti al massimo una volta per tentativo di elaborazione.
 
 In Jaeger, `process_check` riporta `lab.cache.lookup` con uno fra `hit`, `miss`, `invalid`, `error` e `disabled`. Quando il worker tenta la scrittura compare anche `lab.cache.store` con `stored` o `error`. Un comando fallito marca il proprio span e il log `cache_lookup` o `cache_store` ne riporta lo `span_id`. Un JSON invalido viene segnalato sull'handler dopo una lettura Redis riuscita. Vedi gli [esperimenti sulla cache](esperimenti.md#osservare-hit-miss-e-scadenza).
 
@@ -120,15 +121,15 @@ Upstream espone `GET /lookup?code=ABC123`. Il codice segue gli stessi vincoli di
 
 Una risposta riuscita è `200` con `{"code":"ABC123","result":"ok"}`. `CheckResult` richiede il codice e il risultato letterale `ok`, senza campi aggiuntivi. Il worker controlla lo stato HTTP, valida il JSON e verifica che il codice corrisponda a quello richiesto, prima di consentire l'ack.
 
-Lo scenario è fisso per la vita di upstream: un'attesa asincrona precede la risposta configurata, `200` oppure `503` con `{"detail":"Errore upstream simulato"}`. `/health` risponde subito con `{"status":"ok"}`, anche quando le consultazioni sono lente o falliscono. Configurazione e comandi sono in [sviluppo locale](../dev/sviluppo.md#scenario-http-di-upstream).
+Un'attesa asincrona precede la risposta `200` o `503`. Nello scenario di successo si può far rispondere `503` alle prime richieste valide di ogni processo. `/health` risponde subito con `{"status":"ok"}` e lascia intatto quel contatore. Configurazione e comandi sono in [sviluppo locale](../dev/sviluppo.md#scenario-http-di-upstream).
 
-Il worker condivide un client con timeout espliciti per connessione, lettura, scrittura e acquisizione dal pool. Non segue redirect e non effettua retry. Errori HTTP, connessione fallita, timeout e risposte invalide producono `processing_failed` e `message_rejected`; il log include il tipo di errore e, quando disponibile, lo stato HTTP. Senza DLQ il messaggio viene scartato. Il `202` dell'API continua a riguardare solo la pubblicazione.
+Il worker condivide un client con timeout espliciti per connessione, lettura, scrittura e acquisizione dal pool. Il client effettua una sola consultazione per tentativo applicativo, con redirect disattivati. Il callback AMQP applica la politica di retry.
 
-Un timeout di lettura significa che il client ha smesso di attendere. Upstream può completare dopo quel momento e registrare `200`: la sua trace non deve necessariamente mostrare un errore. Gli span client, handler e consumer mostrano invece il fallimento osservato dal worker. Una cancellazione durante lo shutdown resta distinta: lascia il messaggio senza ack/reject, permettendo una futura riconsegna del broker.
+Un timeout di lettura significa che il client ha smesso di attendere. Upstream può completare dopo quel momento e registrare `200`. Gli span client e handler mostrano il fallimento osservato dal worker. Il consumer registra l'esito finale della consegna, che può riuscire con un tentativo successivo.
 
 ## Leggere i tempi
 
-Il consumer riporta `lab.sent_at`, `lab.received_at` e `lab.delivery_latency_ms`. Gli eventi `message_received`, `processing_started` e `processing_finished` separano ricezione, attesa ed elaborazione. `lab.worker_wait_ms` misura con un orologio monotono ricezione → inizio handler, includendo attesa dello slot e validazione. Gli istanti degli eventi restano UTC.
+Il consumer riporta `lab.sent_at`, `lab.received_at` e `lab.delivery_latency_ms`. Gli eventi `message_received`, `processing_started` e `processing_finished` separano ricezione, attesa ed elaborazione. `lab.worker_wait_ms` misura con un orologio monotono il tempo dalla ricezione all'inizio del primo handler, includendo attesa dello slot e validazione. `retry_scheduled` indica l'attesa minima prima di richiedere un nuovo slot. Gli istanti degli eventi restano UTC.
 
 Con prefetch maggiore della concorrenza una parte dell'attesa passa dal broker al worker. Con prefetch basso rimane soprattutto prima della ricezione. La durata dell'handler include le attese delle dipendenze. Le barre degli span Redis e HTTP mostrano la quota spesa nelle rispettive operazioni.
 
@@ -136,11 +137,13 @@ Invio → ricezione copre anche il tempo che precede l'esecuzione del callback d
 
 ## Riconsegna ed errori
 
-Se il processo o la connessione si interrompono prima dell'ack, RabbitMQ può riconsegnare il messaggio. Il flag `redelivered` aiuta a riconoscere questa situazione. Il lavoro può quindi essere eseguito più di una volta.
+Il worker riprova HTTP `502`, `503` e `504`, i timeout di HTTPX, gli errori di rete e gli errori di protocollo provenienti dal server. Gli altri status, i risultati invalidi, gli errori inattesi e i body malformati terminano subito. Il limite predefinito è **tre tentativi per consegna**, con attese di **250 ms** e **500 ms**. La consegna occupa prefetch durante l'attesa e cede lo slot di concorrenza. `lab.attempt` identifica lo span `process_check` e `lab.attempts` conta i tentativi sul consumer. I log `retry_scheduled` includono l'attesa e il tipo di errore, oltre allo stato HTTP quando disponibile.
 
-Un errore dell'handler segue invece la politica esplicita `requeue=False`: oggi manca una DLQ e il messaggio rifiutato viene scartato. Questa politica resta prevista fino al passo 6, quando arriveranno retry limitati e dead letter queue.
+Se il canale originale risulta chiuso prima del prossimo tentativo, il worker registra `retry_interrupted` nel log e nello span consumer. Il motivo è `channel_closed` e il numero riportato corrisponde all'ultimo tentativo eseguito. Il callback termina lasciando la consegna senza settlement. Se aio-pika cancella il callback prima del controllo, lo span riporta `processing_cancelled`.
 
-La riconsegna del broker può seguire una consegna senza ack. Il retry applicativo richiede una politica di nuovi tentativi. La cache riusa risultati per codice, mentre l'esercizio futuro di idempotenza riconoscerà i lavori ripetuti dal `message_id`.
+Se il processo o la connessione si interrompono prima del settlement, RabbitMQ può riconsegnare lo stesso messaggio. Il nuovo consumer ha `redelivered=true`, eredita il contesto del producer originale e riparte dal tentativo 1. Ripetute interruzioni possono quindi far eseguire il lavoro più volte. Il budget vive nel callback della singola consegna.
+
+Un reject terminale viene instradato alla DLQ `lab.checks.worker.dlq`. Il broker conserva body e identificativi e scrive `x-death` con coda di origine, ragione `rejected` e numero di inoltri. Il log `message_rejected` attesta l'invio del reject. Per verificare l'arrivo, ispezionare la DLQ. Il dead-lettering delle code classiche avviene senza publisher confirm interno, quindi la disponibilità della coda di destinazione è necessaria perché il broker possa conservarvi il messaggio. [Dead-letter exchange in RabbitMQ](https://blog.rabbitmq.com/docs/4.3/dlx)
 
 ## Leggere i log
 

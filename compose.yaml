@@ -1,7 +1,7 @@
 name: observability-lab
 
 x-runtime: &runtime
-  image: observability-lab:step5
+  image: observability-lab:step6
   build: .
   stop_grace_period: 20s
   restart: "no"
@@ -18,6 +18,8 @@ x-application: &application
   depends_on:
     rabbitmq:
       condition: service_healthy
+    rabbitmq-init:
+      condition: service_completed_successfully
 
 services:
   jaeger:
@@ -58,6 +60,16 @@ services:
     stop_grace_period: 30s
     restart: "no"
 
+  rabbitmq-init:
+    <<: *runtime
+    command: ["python", "-m", "observability_lab.broker_setup"]
+    environment:
+      <<: *application-environment
+      LAB_BROKER_MANAGEMENT_URL: "http://rabbitmq:15672"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
   redis:
     image: redis:8.10.3-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3
     command: ["redis-server", "--save", "", "--appendonly", "no"]
@@ -92,9 +104,13 @@ services:
       LAB_CACHE_TTL_SECONDS: ${LAB_CACHE_TTL_SECONDS:-30}
       LAB_WORKER_PREFETCH: ${LAB_WORKER_PREFETCH:-4}
       LAB_WORKER_CONCURRENCY: ${LAB_WORKER_CONCURRENCY:-2}
+      LAB_WORKER_MAX_ATTEMPTS: ${LAB_WORKER_MAX_ATTEMPTS:-3}
+      LAB_WORKER_RETRY_DELAY_SECONDS: ${LAB_WORKER_RETRY_DELAY_SECONDS:-0.25}
     depends_on:
       rabbitmq:
         condition: service_healthy
+      rabbitmq-init:
+        condition: service_completed_successfully
       upstream:
         condition: service_healthy
 
@@ -104,6 +120,7 @@ services:
     environment:
       LAB_UPSTREAM_DELAY_MS: ${LAB_UPSTREAM_DELAY_MS:-500}
       LAB_UPSTREAM_STATUS_CODE: ${LAB_UPSTREAM_STATUS_CODE:-200}
+      LAB_UPSTREAM_FAIL_FIRST_REQUESTS: ${LAB_UPSTREAM_FAIL_FIRST_REQUESTS:-0}
       LAB_OTLP_TRACES_ENDPOINT: "http://otel-collector:4318/v1/traces"
     ports:
       - "127.0.0.1:${LAB_UPSTREAM_PORT:-8001}:8000"

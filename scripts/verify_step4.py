@@ -34,7 +34,7 @@ from verify_step2 import (
     matches_operation,
     span_named,
 )
-from verify_step3 import configure_upstream, worker_events
+from verify_step3 import UPSTREAM_SETTINGS, configure_upstream, worker_events
 
 
 def maximum_overlap(spans: list[dict]) -> int:
@@ -154,8 +154,7 @@ def main() -> None:
     config = json.loads(compose("config", "--format", "json"))["services"]
     assert float(config["worker"]["environment"]["LAB_UPSTREAM_TIMEOUT"]) == 2
     initial_upstream = {
-        key: str(config["upstream"]["environment"][key])
-        for key in ("LAB_UPSTREAM_DELAY_MS", "LAB_UPSTREAM_STATUS_CODE")
+        key: str(config["upstream"]["environment"][key]) for key in UPSTREAM_SETTINGS
     }
     initial_worker = {
         key: str(config["worker"]["environment"][key])
@@ -171,7 +170,11 @@ def main() -> None:
     assert state.get("messages") == 0 and state.get("consumers") == 1, state
     try:
         configure_upstream(
-            {"LAB_UPSTREAM_DELAY_MS": "500", "LAB_UPSTREAM_STATUS_CODE": "200"}
+            {
+                "LAB_UPSTREAM_DELAY_MS": "500",
+                "LAB_UPSTREAM_STATUS_CODE": "200",
+                "LAB_UPSTREAM_FAIL_FIRST_REQUESTS": "0",
+            }
         )
         for prefetch, concurrency in ((1, 1), (4, 1), (4, 2), (2, 2)):
             verify_batch(prefetch, concurrency)

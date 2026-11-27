@@ -10,6 +10,8 @@ import os
 
 from verify_step1 import (
     API,
+    MANAGEMENT,
+    QUEUE,
     compose,
     publish,
     queue_state,
@@ -17,7 +19,7 @@ from verify_step1 import (
     wait_empty,
     wait_until,
     wait_worker,
-    without_cache,
+    worker_overrides,
 )
 from verify_step2 import (
     CONSUMER,
@@ -33,6 +35,12 @@ from verify_step2 import (
 )
 
 UPSTREAM = f"http://127.0.0.1:{os.getenv('LAB_UPSTREAM_PORT', '8001')}"
+UPSTREAM_SETTINGS = (
+    "LAB_UPSTREAM_DELAY_MS",
+    "LAB_UPSTREAM_STATUS_CODE",
+    "LAB_UPSTREAM_FAIL_FIRST_REQUESTS",
+)
+DLQ = QUEUE + ".dlq"
 
 
 def worker_events(message_id: str) -> list[dict]:
@@ -64,6 +72,39 @@ def assert_error(span: dict) -> None:
     assert span.get("status", {}).get("code") in (2, "STATUS_CODE_ERROR"), span
 
 
+def wait_dead_letter(message_id: str, code: str) -> None:
+    """Ispeziona la copia del messaggio rifiutato, lasciandola nella DLQ."""
+    request_id = worker_events(message_id)[0]["request_id"]
+
+    def arrived() -> bool:
+        """Attende l'inoltro del broker e verifica metadati e payload."""
+        ready = queue_state(DLQ).get("messages_ready", 0)
+        if not ready:
+            return False
+        status, messages = request_json(
+            MANAGEMENT + DLQ + "/get",
+            {"count": ready, "ackmode": "ack_requeue_true", "encoding": "auto"},
+            authenticated=True,
+        )
+        assert status == 200 and isinstance(messages, list), (status, messages)
+        matching = [
+            m for m in messages if m["properties"].get("message_id") == message_id
+        ]
+        if not matching:
+            return False
+        (delivery,) = matching
+        properties = delivery["properties"]
+        assert properties["correlation_id"] == request_id, delivery
+        assert properties["delivery_mode"] == 2, delivery
+        assert json.loads(delivery["payload"]) == {"code": code}, delivery
+        (death,) = properties["headers"]["x-death"]
+        assert death["queue"] == "lab.checks.worker", death
+        assert death["reason"] == "rejected" and death["count"] == 1, death
+        return True
+
+    wait_until(arrived, f"messaggio {message_id} in DLQ")
+
+
 def verify_scenario(status: int, delay_ms: int, *, timeout: bool = False) -> None:
     """Pubblica un messaggio e ne verifica chiamata HTTP, trace e settlement.
 
@@ -76,9 +117,11 @@ def verify_scenario(status: int, delay_ms: int, *, timeout: bool = False) -> Non
         {
             "LAB_UPSTREAM_STATUS_CODE": str(status),
             "LAB_UPSTREAM_DELAY_MS": str(delay_ms),
+            "LAB_UPSTREAM_FAIL_FIRST_REQUESTS": "0",
         }
     )
-    message_id = publish(f"STEP3-{status}-{delay_ms}")
+    code = f"STEP3-{status}-{delay_ms}"
+    message_id = publish(code)
     if status == 200 and not timeout:
         trace = connected_trace(message_id)
     else:
@@ -89,6 +132,7 @@ def verify_scenario(status: int, delay_ms: int, *, timeout: bool = False) -> Non
             f"reject del messaggio {message_id}",
         )
         wait_empty()
+        wait_dead_letter(message_id, code)
         trace = find_trace(
             message_id, "api", {SERVER, PRODUCER, CONSUMER, PROCESSING, HTTP_SERVER}
         )
@@ -137,14 +181,15 @@ def main() -> None:
     config = json.loads(compose("config", "--format", "json"))["services"]
     assert float(config["worker"]["environment"]["LAB_UPSTREAM_TIMEOUT"]) == 2
     initial = {
-        key: str(config["upstream"]["environment"][key])
-        for key in ("LAB_UPSTREAM_DELAY_MS", "LAB_UPSTREAM_STATUS_CODE")
+        key: str(config["upstream"]["environment"][key]) for key in UPSTREAM_SETTINGS
     }
     wait_until(lambda: request_json(API + "/openapi.json")[0] == 200, "API pronta")
     wait_worker()
     state = queue_state()
     assert state.get("messages") == 0 and state.get("consumers") == 1, state
-    with without_cache():
+    with worker_overrides(
+        {"LAB_CACHE_TTL_SECONDS": "0", "LAB_WORKER_MAX_ATTEMPTS": "1"}
+    ):
         try:
             verify_scenario(200, 500)
             verify_scenario(503, 500)

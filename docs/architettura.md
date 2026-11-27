@@ -2,9 +2,9 @@
 
 [Indice della guida](README.md) · [Messaggistica](messaggistica.md) · [Esperimenti](esperimenti.md) · [Glossario](glossario.md)
 
-## Sette servizi e un batch
+## Servizi e flusso di un batch
 
-Il laboratorio esegue sette servizi con [Docker Compose](../compose.yaml): API FastAPI, RabbitMQ, worker asincrono, Redis, upstream HTTP, OpenTelemetry Collector e Jaeger.
+API FastAPI, RabbitMQ, worker asincrono, Redis, upstream HTTP, OpenTelemetry Collector e Jaeger restano avviati. `rabbitmq-init` termina dopo aver preparato la coda dei rifiuti terminali. [Configurazione Compose](../compose.yaml)
 
 ```mermaid
 flowchart TB
@@ -14,6 +14,8 @@ flowchart TB
     api -->|"202: request_id, items"| client
     rabbitmq -->|"consegna"| worker["worker<br/>validazione e handler"]
     worker -->|"ack dopo il successo"| rabbitmq
+    worker -->|"reject terminale"| rabbitmq
+    rabbitmq -->|"policy"| dlq["DLQ"]
     worker -->|"GET e SET con TTL"| redis["Redis<br/>cache per codice"]
     worker -->|"GET /lookup quando serve"| upstream["upstream HTTP<br/>latenza ed errori controllabili"]
     api --> logs["log JSON su stdout"]
@@ -41,7 +43,7 @@ Il worker condivide un `httpx.AsyncClient` e, quando la cache è attiva, un clie
 
 Lo stesso ciclo di vita avvia l'exporter OTLP e il thread di `BatchSpanProcessor`, poi drena le trace dopo la chiusura delle risorse AMQP. Il provider può essere costruito senza aprire connessioni o avviare thread: importare il modulo dell'API rimane un'operazione inerte. I test iniettano provider distinti senza sostituire quello globale.
 
-Compose aspetta il healthcheck di RabbitMQ prima di avviare API e worker; il worker attende anche upstream. Il suo `/health` è immediato e indipendente dai guasti simulati. Se il primo collegamento AMQP fallisce, il processo termina. Dopo una connessione riuscita, `aio-pika.connect_robust` gestisce riconnessione e ripristino delle risorse. Con `restart: "no"`, il riavvio del broker deve essere recuperato dagli stessi processi API e worker.
+Compose avvia `rabbitmq-init` dopo il controllo di salute di RabbitMQ. L'inizializzatore configura e verifica la DLQ tramite l'API di gestione. API e worker attendono che abbia terminato con successo. Il worker attende anche upstream, il cui `/health` risponde subito. Dopo il primo collegamento AMQP riuscito, `aio-pika.connect_robust` ripristina connessioni e risorse negli stessi processi API e worker.
 
 All'arresto il worker ferma nuove consegne, attende i callback entro il limite configurato e cancella le attività residue. Le consegne rimaste senza ack possono tornare disponibili alla chiusura della connessione. I timeout e i margini concessi da Compose sono documentati in [sviluppo locale](../dev/sviluppo.md#configurazione).
 
@@ -63,6 +65,8 @@ POST /checks                            SERVER, api
 Le instrumentazioni ufficiali FastAPI, HTTPX e aio-pika gestiscono span di trasporto e propagazione. Il worker aggiunge `process_check` e uno span `CLIENT` per comando Redis tentato, con `db.system.name=redis` e `db.operation.name` uguale a `GET` o `SET`. I due tipi di `GET` si distinguono dagli attributi. Sullo span applicativo, `lab.cache.lookup` indica l'esito della lettura e `lab.cache.store` quello della scrittura tentata. Un hit singolo produce **5 span**, un miss riuscito con scrittura **8** e il fallback con lettura Redis fallita **7**. Con cache disattivata, un batch di N elementi riusciti produce **1 + 5N span**.
 
 Il producer automatico comprende la chiamata di publish e il confirm; l'attesa preliminare del canale resta nello span HTTP, con eventi `publisher_wait_started`, `publisher_ready` e `message_sent` associati al message ID. Il consumer comprende attesa dello slot, handler e settlement. Una relazione parent/child esprime causalità: il consumo può proseguire dopo la fine del producer o iniziare prima del confirm; gli intervalli non devono essere interamente annidati.
+
+Nel retry più span `process_check` sono figli dello stesso consumer. Ciascuno contiene soltanto le operazioni di quel tentativo. Una riconsegna aggiunge un consumer sotto lo stesso producer. La [guida alla messaggistica](messaggistica.md#riconsegna-ed-errori) descrive i casi e gli esiti.
 
 I nomi e gli attributi AMQP sono quelli emessi dall'instrumentazione fissata, inclusi `messaging.message.id` e `messaging.conversation_id`. I collaudi identificano i rami tramite kind, ID e parent, senza dipendere dal nome del producer o consumer. Gli errori prima del publish e i timeout esterni sono registrati nello span HTTP: un producer terminato per cancellazione non è necessariamente marcato come errore dall'instrumentazione ufficiale.
 
@@ -90,9 +94,11 @@ Jaeger usa storage in memoria: riavviarlo elimina le trace. Log e trace restano 
 | [tracing.py](../src/observability_lab/tracing.py) | `instrument_amqp` gestisce wrapper e propagatore tollerante; `create_provider` prepara identità e campionamento; `export_traces` gestisce export e shutdown; `record_failure` registra errori intercettati |
 | [verify_step1.py](../scripts/verify_step1.py) | Collauda i servizi in container, inclusi persistenza, riconnessione e shutdown |
 | [verify_step2.py](../scripts/verify_step2.py) | Verifica trace e parent tramite API Jaeger v3, correlazione dei log, backlog e guasto del Collector |
-| [verify_step3.py](../scripts/verify_step3.py) | Verifica successo, 503, timeout, scarto senza retry e recupero, ripristinando lo scenario iniziale |
+| [verify_step3.py](../scripts/verify_step3.py) | Verifica successo, 503 e timeout con un tentativo, reject e arrivo in DLQ |
 | [verify_step4.py](../scripts/verify_step4.py) | Confronta quattro combinazioni di prefetch e concorrenza su sei messaggi e 31 span, poi ripristina worker e upstream |
 | [verify_step5.py](../scripts/verify_step5.py) | Verifica hit, miss, scadenza, fallback e ripresa della cache dopo il riavvio di Redis |
+| [broker_setup.py](../src/observability_lab/broker_setup.py) | Dichiara la DLQ e applica la policy RabbitMQ alla coda di lavoro |
+| [verify_step6.py](../scripts/verify_step6.py) | Verifica recupero, esaurimento, riconsegna dopo interruzione e cache per tentativo |
 
 Per leggere il codice, seguire contratti → API → messaggistica → worker, quindi i [test](../tests/). Questi ultimi mostrano anche i percorsi di errore e i limiti delle garanzie.
 

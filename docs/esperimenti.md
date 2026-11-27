@@ -2,7 +2,7 @@
 
 [Indice della guida](README.md) · [Architettura](architettura.md) · [Messaggistica](messaggistica.md) · [Glossario](glossario.md)
 
-Queste prove aiutano a osservare il comportamento dei passi 1–5. Eseguire i comandi dalla radice del repository, dopo l'[avvio dei servizi](../dev/sviluppo.md#avvio-dei-servizi). Usare un laboratorio senza altre richieste in corso e partire dalla coda vuota per le prove di persistenza. Salvo gli esperimenti HTTP dedicati, mantenere upstream nello scenario di successo predefinito.
+Queste prove aiutano a osservare il comportamento dei passi 1–6. Eseguire i comandi dalla radice del repository dopo l'avvio dei servizi. Usare un laboratorio senza altre richieste in corso e partire dalla coda vuota per le prove di persistenza. Per gli esperimenti generali usare lo scenario HTTP di successo predefinito. [Avvio dei servizi](../dev/sviluppo.md#avvio-dei-servizi)
 
 La console RabbitMQ è disponibile con i valori predefiniti su [localhost:15672](http://localhost:15672), con credenziali locali `lab` / `lab`. Gli indirizzi e le credenziali negli esempi di questa pagina usano i default: se sono stati modificati, adeguarli secondo la [configurazione](../dev/sviluppo.md#configurazione). Osservare la coda `lab.checks.worker` senza usare la funzione di consumo della console.
 
@@ -212,9 +212,15 @@ Lo span HTTP client aiuta a distinguere l'attesa simulata nel worker dall'attesa
 
 Impostare [TTL a zero](../dev/sviluppo.md#scenario-redis). Configurare upstream prima con `503` e ritardo di 500 ms, poi con `200` e ritardo di 3500 ms. Ricreare upstream dopo ogni modifica, attendere il suo healthcheck e conservare gli identificativi delle richieste. Seguire la [procedura per lo scenario HTTP](../dev/sviluppo.md#scenario-http-di-upstream).
 
-In entrambi i casi l'API risponde `202`, perché la pubblicazione riesce. Nel worker cercare `processing_failed` e `message_rejected` dello stesso messaggio, senza `message_acked` o ulteriori tentativi. Con `503`, il log riporta `HTTPStatusError` e lo stato HTTP; gli span client, server, handler e consumer mostrano errore. Con il ritardo superiore al timeout, compare `ReadTimeout` e falliscono gli span client, handler e consumer. Upstream può completare in seguito con `200`: attendere l'export del suo span prima di confrontare le durate.
+In entrambi i casi l'API risponde `202`, perché la pubblicazione riesce. Con il budget predefinito, seguire tre `process_check` sotto lo stesso consumer e due `retry_scheduled`. Con `503`, il log riporta `HTTPStatusError` e lo stato HTTP. Con il ritardo superiore al timeout compare `ReadTimeout`. Upstream può completare in seguito con `200`. Attendere l'export dei suoi span prima di confrontare le durate.
 
-Il reject usa `requeue=False` e il broker scarta il messaggio. Ripristinare lo scenario iniziale, ricreare upstream e inviare un nuovo codice per vedere il risultato valido e l'ack. Al termine ripristinare il TTL e ricreare il worker.
+Alla fine cercare `processing_failed` e `message_rejected` dello stesso messaggio. Nella console RabbitMQ aprire `lab.checks.worker.dlq` e ispezionarlo con l'opzione di requeue, che conserva il messaggio in coda. Confrontare `message_id`, `correlation_id` e `x-death` con i log e la coda di origine. Il collaudo del passo 3 usa un budget di uno per isolare la durata della singola chiamata. [Collaudi in container](../dev/sviluppo.md#collaudo-dei-servizi-in-container)
+
+## Osservare recupero e riconsegna
+
+Con il TTL a zero, impostare `LAB_UPSTREAM_STATUS_CODE=200` e `LAB_UPSTREAM_FAIL_FIRST_REQUESTS=1`, poi ricreare upstream e inviare un solo codice. La prima chiamata riceve `503`, il suo `process_check` termina in errore e il secondo tentativo porta all'ack nella stessa consegna. In Jaeger, i due tentativi sono figli dello stesso consumer. Con TTL di 30 s e un codice nuovo, il primo tentativo fa `GET` Redis e HTTP. Il secondo aggiunge il `SET` dopo il successo. Una richiesta successiva con lo stesso codice osserva un hit.
+
+Per vedere una riconsegna, ricreare upstream nello scenario con il primo `503`. Impostare `LAB_WORKER_RETRY_DELAY_SECONDS=20`, `LAB_SHUTDOWN_TIMEOUT=0.25` e TTL a zero, poi ricreare il worker. Inviare un codice, attendere `retry_scheduled` e fermare subito il worker con `docker compose stop worker`. La consegna torna pronta in RabbitMQ. Al `docker compose start worker`, cercare lo stesso `message_id` con `redelivered=true`, un nuovo consumer nella stessa trace e `lab.attempt=1` sullo span che porta all'ack. Ripristinare le variabili iniziali e ricreare upstream e worker. [Configurazione locale](../dev/sviluppo.md#configurazione)
 
 ## Osservare hit, miss e scadenza
 
@@ -240,4 +246,4 @@ Il [collaudo del passo 5](../dev/sviluppo.md#collaudo-dei-servizi-in-container) 
 
 I test di integrazione coprono anche mancato instradamento, body invalido e riconsegna di un messaggio senza ack. Lo script sui container rende ripetibili le prove complete di flusso, persistenza, riconnessione e shutdown: comandi e condizioni d'uso sono in [sviluppo locale](../dev/sviluppo.md#test-e-collaudo).
 
-Il [collaudo del passo 2](../scripts/verify_step2.py) verifica trace unica, backlog e guasto del Collector. Il [passo 3](../scripts/verify_step3.py) automatizza gli scenari HTTP, il [passo 4](../scripts/verify_step4.py) batch e concorrenza, il [passo 5](../scripts/verify_step5.py) scadenza e guasto della cache. I prossimi esercizi sono nella [roadmap](../dev/progetto.md).
+Gli script dei passi 2–6 coprono trace, HTTP, concorrenza, cache e gestione dei guasti. [Comandi e prerequisiti dei collaudi](../dev/sviluppo.md#collaudo-dei-servizi-in-container)

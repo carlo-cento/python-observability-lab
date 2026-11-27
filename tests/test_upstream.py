@@ -77,6 +77,24 @@ async def test_health_ignores_scenario_and_does_not_create_span(tracing, monkeyp
     assert not tracing[1].get_finished_spans()
 
 
+@pytest.mark.asyncio
+async def test_only_valid_lookups_consume_the_initial_failures(tracing):
+    """Health e query invalide lasciano intatto il budget dei 503 iniziali."""
+    app = upstream.create_app(
+        Settings(_env_file=None, upstream_delay_ms=0, upstream_fail_first_requests=2),
+        tracer_provider=tracing[0]["upstream"],
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://upstream"
+    ) as client:
+        assert (await client.get("/health")).status_code == 200
+        assert (await client.get("/lookup")).status_code == 422
+        responses = await asyncio.gather(
+            *(client.get("/lookup", params={"code": str(code)}) for code in range(3))
+        )
+    assert [response.status_code for response in responses] == [503, 503, 200]
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -86,6 +104,7 @@ async def test_health_ignores_scenario_and_does_not_create_span(tracing, monkeyp
         {"upstream_delay_ms": -1},
         {"upstream_delay_ms": 1.5},
         {"upstream_status_code": 404},
+        {"upstream_fail_first_requests": -1},
         {"upstream_base_url": "invalid"},
     ],
 )
@@ -135,7 +154,8 @@ def test_building_upstream_does_not_start_threads(monkeypatch):
 async def test_worker_calls_once_and_settles_after_http(
     broker, message, tracing, scenario, caplog, consumer
 ):
-    """Solo una risposta valida consente l'ack; ogni guasto viene scartato."""
+    """Con budget di uno, solo una risposta valida consente l'ack."""
+    broker.settings.worker_max_attempts = 1
     calls = []
 
     async def respond(request):

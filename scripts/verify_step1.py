@@ -6,7 +6,7 @@ import os
 import subprocess
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -71,9 +71,9 @@ def wait_until(predicate: Callable[[], bool], description: str) -> None:
     raise AssertionError(f"Timeout: {description}")
 
 
-def queue_state() -> dict:
+def queue_state(queue_path: str = QUEUE) -> dict:
     """Legge contatori e consumer dalla console HTTP senza consumare messaggi."""
-    url = MANAGEMENT + QUEUE
+    url = MANAGEMENT + queue_path
     # I totali interrogano la coda anche tra due campioni della console.
     status, totals = request_json(
         url + "?disable_stats=true&enable_queue_totals=true", authenticated=True
@@ -156,16 +156,21 @@ def configure_worker(environment: dict[str, str]) -> None:
 
 
 @contextmanager
-def without_cache() -> Iterator[None]:
-    """Disattiva Redis per il collaudo e ripristina il TTL risolto da Compose."""
-    setting = "LAB_CACHE_TTL_SECONDS"
+def worker_overrides(environment: dict[str, str]) -> Iterator[None]:
+    """Configura il worker e ripristina i valori Compose anche dopo un errore."""
     config = json.loads(compose("config", "--format", "json"))
-    ttl = str(config["services"]["worker"]["environment"][setting])
+    settings = config["services"]["worker"]["environment"]
+    initial = {key: str(settings[key]) for key in environment}
     try:
-        configure_worker({setting: "0"})
+        configure_worker(environment)
         yield
     finally:
-        configure_worker({setting: ttl})
+        configure_worker(initial)
+
+
+def without_cache() -> AbstractContextManager[None]:
+    """Disattiva Redis per il collaudo e ripristina il TTL risolto da Compose."""
+    return worker_overrides({"LAB_CACHE_TTL_SECONDS": "0"})
 
 
 def verify_persistence(recreate: bool) -> None:

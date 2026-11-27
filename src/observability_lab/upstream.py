@@ -25,8 +25,8 @@ def create_app(
 ) -> FastAPI:
     """Costruisce upstream senza avviare exporter o thread.
 
-    La configurazione resta fissa per la vita del processo. Un provider
-    esterno consente test con exporter in memoria e chiusura del chiamante.
+    Il contatore dei guasti iniziali appartiene all'app. Un provider esterno
+    consente test con exporter in memoria e chiusura del chiamante.
 
     Args:
         settings: Scenario esplicito, oppure configurazione dall'ambiente.
@@ -37,6 +37,7 @@ def create_app(
     """
     settings = settings or Settings()
     provider = tracer_provider or create_provider("upstream")
+    remaining_failures = settings.upstream_fail_first_requests
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
@@ -81,14 +82,19 @@ def create_app(
                 "lab.upstream.delay_ms": settings.upstream_delay_ms,
             }
         )
-        await asyncio.sleep(settings.upstream_delay_ms / 1000)
+        nonlocal remaining_failures
         failed = settings.upstream_status_code == 503
+        if not failed and remaining_failures:
+            remaining_failures -= 1
+            failed = True
+        status_code = 503 if failed else 200
+        await asyncio.sleep(settings.upstream_delay_ms / 1000)
         log_event(
             logger,
             "lookup_completed",
             "failure" if failed else "success",
             code=check.code,
-            http_status_code=settings.upstream_status_code,
+            http_status_code=status_code,
             delay_ms=settings.upstream_delay_ms,
         )
         if failed:

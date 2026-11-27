@@ -2,10 +2,12 @@
 
 import asyncio
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, PropertyMock, call
 
 import httpx
 import pytest
+from aio_pika.exceptions import ChannelInvalidStateError
+from opentelemetry.trace import SpanKind, StatusCode
 from pydantic import ValidationError
 from redis.asyncio import Redis
 
@@ -14,6 +16,145 @@ from observability_lab.http_client import open_http_client
 from observability_lab.messaging import Broker
 from observability_lab.settings import Settings
 from observability_lab.worker import Worker
+
+
+@pytest.mark.parametrize(
+    ("failure", "retried"),
+    [
+        (502, True),
+        (503, True),
+        (504, True),
+        (500, False),
+        (429, False),
+        (httpx.ReadTimeout("timeout"), True),
+        (httpx.ConnectError("connessione chiusa"), True),
+        (httpx.RemoteProtocolError("risposta interrotta"), True),
+        (httpx.LocalProtocolError("richiesta invalida"), False),
+        (ValueError("risultato invalido"), False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_worker_retries_only_transient_http_errors(
+    broker, message, monkeypatch, failure, retried
+):
+    """Applica l'attesa soltanto agli errori transitori prima del settlement."""
+    if isinstance(failure, int):
+        request = httpx.Request("GET", "http://upstream/lookup")
+        response = httpx.Response(failure, request=request)
+        failure = httpx.HTTPStatusError("errore", request=request, response=response)
+    sleep = AsyncMock()
+    monkeypatch.setattr(worker_module.asyncio, "sleep", sleep)
+    handler = AsyncMock(side_effect=[failure, None])
+    await Worker(broker, handler).handle_message(message)
+    if retried:
+        assert handler.await_count == 2
+        sleep.assert_awaited_once_with(0.25)
+        message.ack.assert_awaited_once()
+        message.reject.assert_not_awaited()
+    else:
+        handler.assert_awaited_once()
+        sleep.assert_not_awaited()
+        message.ack.assert_not_awaited()
+        message.reject.assert_awaited_once_with(requeue=False)
+
+
+@pytest.mark.asyncio
+async def test_exhausted_retry_budget_records_each_attempt(
+    broker, message, monkeypatch, tracing, consumer
+):
+    """Due attese e tre tentativi terminano con un solo reject della consegna."""
+    sleep = AsyncMock()
+    monkeypatch.setattr(worker_module.asyncio, "sleep", sleep)
+    handler = AsyncMock(side_effect=httpx.ReadTimeout("upstream lento"))
+    async with consumer(Worker(broker, handler)) as callback:
+        await callback(message)
+    assert handler.await_count == 3
+    assert sleep.await_args_list == [call(0.25), call(0.5)]
+    message.reject.assert_awaited_once_with(requeue=False)
+    message.ack.assert_not_awaited()
+    spans = tracing[1].get_finished_spans()
+    delivery = next(span for span in spans if span.kind == SpanKind.CONSUMER)
+    attempts = [span for span in spans if span.name == "process_check"]
+    assert [span.attributes["lab.attempt"] for span in attempts] == [1, 2, 3]
+    assert all(span.parent.span_id == delivery.context.span_id for span in attempts)
+    assert all(span.status.status_code == StatusCode.ERROR for span in spans)
+    assert delivery.attributes["lab.attempts"] == 3
+
+
+@pytest.mark.asyncio
+async def test_retry_wait_releases_slot_and_cancellation_leaves_delivery_unsettled(
+    broker, message, monkeypatch
+):
+    """Un secondo messaggio avanza mentre il primo attende e può essere interrotto."""
+    broker.settings.worker_concurrency = 1
+    waiting = asyncio.Event()
+
+    async def pause(delay):
+        """Tiene sospeso soltanto il retry del primo messaggio."""
+        waiting.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(worker_module.asyncio, "sleep", pause)
+    handler = AsyncMock(side_effect=[httpx.ReadTimeout("lento"), None])
+    worker = Worker(broker, handler)
+    other = type(message)(
+        **{**vars(message), "message_id": "message-2", "ack": AsyncMock()}
+    )
+    task = asyncio.create_task(worker.handle_message(message))
+    try:
+        await asyncio.wait_for(waiting.wait(), 1)
+        await asyncio.wait_for(worker.handle_message(other), 1)
+        other.ack.assert_awaited_once()
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    message.ack.assert_not_awaited()
+    message.reject.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_retry_skips_delivery_with_a_closed_channel(
+    broker, message, monkeypatch, tracing, consumer, caplog
+):
+    """Il canale chiuso interrompe il retry e lascia la consegna senza settlement."""
+    monkeypatch.setattr(worker_module.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(
+        type(message),
+        "channel",
+        PropertyMock(side_effect=ChannelInvalidStateError),
+        raising=False,
+    )
+    handler = AsyncMock(side_effect=httpx.ReadTimeout("lento"))
+    async with consumer(Worker(broker, handler)) as callback:
+        await callback(message)
+    handler.assert_awaited_once()
+    message.ack.assert_not_awaited()
+    message.reject.assert_not_awaited()
+
+    spans = tracing[1].get_finished_spans()
+    delivery = next(span for span in spans if span.kind == SpanKind.CONSUMER)
+    attempts = [span for span in spans if span.name == "process_check"]
+    assert [span.attributes["lab.attempt"] for span in attempts] == [1]
+    assert delivery.attributes["lab.attempts"] == 1
+    assert delivery.status.status_code == StatusCode.ERROR
+    events = [event.name for event in delivery.events]
+    assert events.index("retry_scheduled") < events.index("retry_interrupted")
+    assert "settlement_uncertain" not in events
+    (interrupted,) = [
+        event for event in delivery.events if event.name == "retry_interrupted"
+    ]
+    assert dict(interrupted.attributes) == {
+        "lab.attempt": 1,
+        "lab.retry.reason": "channel_closed",
+    }
+    (logged,) = [
+        record.event_fields
+        for record in caplog.records
+        if record.getMessage() == "retry_interrupted"
+    ]
+    assert (logged["reason"], logged["attempt"]) == ("channel_closed", 1)
+    assert "settlement_uncertain" not in caplog.messages
 
 
 @pytest.fixture
@@ -209,15 +350,34 @@ async def test_failures_are_rejected_without_requeue(
         handler.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("operation", "failure"), [("ack", None), ("reject", ValueError())]
+)
 @pytest.mark.asyncio
-async def test_connection_loss_during_ack_does_not_reject(
-    broker: Broker, message
+async def test_connection_loss_during_settlement_is_uncertain(
+    broker: Broker, message, operation, failure, tracing, consumer, caplog
 ) -> None:
-    """Un ack incerto non viene seguito da un reject su un canale diverso."""
-    message.ack.side_effect = ConnectionError()
-    await Worker(broker, AsyncMock()).handle_message(message)
-    message.ack.assert_awaited_once()
-    message.reject.assert_not_awaited()
+    """Un guasto durante ack o reject registra un solo settlement incerto."""
+    getattr(message, operation).side_effect = ConnectionError()
+    async with consumer(Worker(broker, AsyncMock(side_effect=failure))) as callback:
+        await callback(message)
+    if operation == "ack":
+        message.ack.assert_awaited_once()
+        message.reject.assert_not_awaited()
+    else:
+        message.reject.assert_awaited_once_with(requeue=False)
+        message.ack.assert_not_awaited()
+    delivery = next(
+        span
+        for span in tracing[1].get_finished_spans()
+        if span.kind == SpanKind.CONSUMER
+    )
+    assert delivery.status.status_code == StatusCode.ERROR
+    events = [event.name for event in delivery.events]
+    assert events.count("settlement_uncertain") == 1
+    assert "retry_interrupted" not in events
+    assert caplog.messages.count("settlement_uncertain") == 1
+    assert "retry_interrupted" not in caplog.messages
 
 
 @pytest.mark.asyncio
@@ -420,10 +580,13 @@ async def test_failed_or_cancelled_handler_releases_slot(broker, message, failur
         {"worker_prefetch": 65536},
         {"worker_concurrency": 0},
         {"worker_concurrency": -1},
+        {"worker_max_attempts": 0},
+        {"worker_retry_delay_seconds": 0},
+        {"worker_retry_delay_seconds": float("inf")},
     ],
 )
 def test_worker_limits_must_be_positive(values):
-    """Il prefetch non accetta zero, che significherebbe consegne illimitate."""
+    """I limiti di elaborazione e retry richiedono valori positivi e finiti."""
     with pytest.raises(ValidationError):
         Settings(_env_file=None, **values)
 

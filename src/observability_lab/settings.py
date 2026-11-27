@@ -18,6 +18,8 @@ class Settings(BaseSettings):
 
     Attributes:
         amqp_url: Indirizzo del broker, mascherato nelle rappresentazioni.
+        broker_management_url: URL per inizializzare la DLQ, se diverso dal locale.
+        management_port: Porta locale dell'API di gestione usata per la DLQ.
         exchange_name: Exchange su cui l'API pubblica i controlli.
         queue_name: Coda da cui il worker riceve i controlli.
         routing_key: Chiave che lega le pubblicazioni alla coda.
@@ -27,11 +29,14 @@ class Settings(BaseSettings):
         shutdown_timeout: Tempo concesso al worker per drenare, in secondi.
         worker_prefetch: Massimo numero di consegne senza settlement per consumer.
         worker_concurrency: Massimo numero di handler attivi nel worker.
+        worker_max_attempts: Numero massimo di tentativi per una consegna.
+        worker_retry_delay_seconds: Attesa base, moltiplicata per il tentativo fallito.
         otlp_traces_endpoint: URL HTTP completo del ricevitore OTLP delle trace.
         upstream_base_url: Indirizzo HTTP del servizio di consultazione.
         upstream_timeout: Timeout delle singole fasi HTTP, in secondi.
         upstream_delay_ms: Attesa simulata prima della risposta, in millisecondi.
         upstream_status_code: Stato simulato, successo 200 oppure errore 503.
+        upstream_fail_first_requests: Prime richieste valide a cui rispondere con 503.
         redis_url: Indirizzo Redis, omesso dalla rappresentazione.
         redis_timeout: Tempo massimo di ciascuna operazione Redis, in secondi.
         cache_ttl_seconds: Durata di una voce dalla scrittura. Zero disattiva la cache.
@@ -42,6 +47,8 @@ class Settings(BaseSettings):
     )
 
     amqp_url: SecretStr = SecretStr("amqp://lab:lab@127.0.0.1:5672/")
+    broker_management_url: HttpUrl | None = None
+    management_port: int = Field(default=15672, gt=0, le=65535)
     exchange_name: str = Field(default="lab.checks", min_length=1)
     queue_name: str = Field(default="lab.checks.worker", min_length=1)
     routing_key: str = Field(default="check.requested", min_length=1)
@@ -51,11 +58,14 @@ class Settings(BaseSettings):
     shutdown_timeout: float = Field(default=5, gt=0)
     worker_prefetch: int = Field(default=4, gt=0, le=65535)
     worker_concurrency: int = Field(default=2, gt=0)
+    worker_max_attempts: int = Field(default=3, ge=1)
+    worker_retry_delay_seconds: float = Field(default=0.25, gt=0, allow_inf_nan=False)
     otlp_traces_endpoint: HttpUrl = HttpUrl("http://127.0.0.1:4318/v1/traces")
     upstream_base_url: HttpUrl = HttpUrl("http://127.0.0.1:8001")
     upstream_timeout: float = Field(default=2, gt=0, allow_inf_nan=False)
     upstream_delay_ms: int = Field(default=500, ge=0)
     upstream_status_code: Literal[200, 503] = 200
+    upstream_fail_first_requests: int = Field(default=0, ge=0)
     redis_url: RedisDsn = Field(
         default=RedisDsn("redis://127.0.0.1:6379/0"), repr=False
     )
