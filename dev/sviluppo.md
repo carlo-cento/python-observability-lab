@@ -59,7 +59,9 @@ Su un nuovo checkout o dopo un cambio di macchina, seguire questa sequenza prima
 
 ## Avvio dei servizi
 
-API, worker, upstream, RabbitMQ, Redis, Collector e Jaeger girano in container separati. I tre processi Python usano la stessa immagine. `uv` serve localmente per test, lint e build.
+API, worker, upstream, RabbitMQ, Redis, Collector e Jaeger girano in container separati. API, worker, upstream e l'inizializzatore `rabbitmq-init` usano la stessa immagine Python. `uv` serve localmente per test, lint e build.
+
+Su Windows, eseguire il worker nel container Linux. L'avvio diretto registra `SIGINT` e `SIGTERM` con `loop.add_signal_handler`, che nell'event loop di Windows solleva `NotImplementedError`.
 
 ```sh
 docker compose config --quiet
@@ -74,7 +76,7 @@ Per aggiornare uno stack del passo 5, fermare API e worker con `docker compose s
 
 Se il log riporta `Policy DLQ inattiva`, controllare nella console RabbitMQ la policy attiva indicata dal messaggio. Per una policy dedicata alla coda di lavoro, aggiungere `dead-letter-exchange` con valore `""` e `dead-letter-routing-key` con il nome della DLQ indicata. Se la policy copre più code, usare una policy specifica a priorità maggiore che combini le impostazioni necessarie per la coda di lavoro e l'instradamento verso la sua DLQ. Poi rilanciare `docker compose up -d`.
 
-Se Redis è indisponibile all'avvio, selezionare i servizi del flusso applicativo e del tracing. Compose include automaticamente RabbitMQ, upstream e Jaeger.
+Se Redis è indisponibile all'avvio, selezionare i servizi del flusso applicativo e del tracing. Compose include automaticamente RabbitMQ, `rabbitmq-init`, upstream e Jaeger.
 
 ```sh
 docker compose up -d --build api worker otel-collector
@@ -240,7 +242,7 @@ uv run --locked python -u scripts/verify_step5.py
 uv run --locked python -u scripts/verify_step6.py
 ```
 
-Gli script leggono da ambiente e `.env` le porte HTTP e le credenziali della console. Tutti usano API e console RabbitMQ, i passi 2–6 consultano anche Jaeger e il passo 5 interroga Redis nel container. I passi 1, 2 e 5 richiedono lo scenario di successo. Per uno stack dedicato, impostare `COMPOSE_PROJECT_NAME` e le porte pubblicate nella stessa shell da cui si avviano servizi e script. [Topologia predefinita](../docs/messaggistica.md#topologia-e-contenuto-amqp)
+Gli script leggono da ambiente e `.env` le porte HTTP e le credenziali della console. Tutti usano API e console RabbitMQ e cercano la coda `lab.checks.worker` nel virtual host `/`. Quando serve la DLQ, cercano `lab.checks.worker.dlq`. I passi 2–6 consultano anche Jaeger e il passo 5 interroga Redis nel container. I passi 1, 2 e 5 richiedono lo scenario di successo. Per uno stack dedicato, impostare `COMPOSE_PROJECT_NAME` e le porte pubblicate nella stessa shell da cui si avviano servizi e script. [Topologia predefinita](../docs/messaggistica.md#topologia-e-contenuto-amqp)
 
 I passi 2–4 ricreano il worker con TTL a zero per isolare HTTP e ripristinano il valore risolto da Compose al termine, anche se un'asserzione fallisce. Eseguire gli script in sequenza e senza altre richieste in corso.
 
@@ -258,7 +260,7 @@ Anche [verify_step2.py](../scripts/verify_step2.py) **interrompe temporaneamente
 
 [verify_step5.py](../scripts/verify_step5.py) richiede coda vuota, un consumer, Redis pronto e TTL di 30 s. Subito dopo il primo ack legge il TTL residuo con `PTTL` e lo confronta con i 30 s attesi, tenendo conto del tempo trascorso dall'invio. La misura deve concludersi entro 5 s per limitare l'incertezza. Verifica poi la sequenza miss → hit → miss, il fallback HTTP con Redis fermo e la ripresa della cache sullo stesso worker. Eseguire il collaudo su uno stack dedicato perché lo stop di Redis svuota le voci della cache.
 
-[verify_step6.py](../scripts/verify_step6.py) usa uno stack dedicato con coda di lavoro vuota, un consumer, timeout HTTP di 2 s e Redis pronto. Ricrea upstream e worker per verificare retry con recupero, `503` e timeout persistenti, arresto durante l'attesa con riconsegna e cache per tentativo. Verifica trace e log, conserva i due rifiuti nella DLQ e ripristina i valori Compose iniziali.
+Eseguire [verify_step6.py](../scripts/verify_step6.py) su uno stack dedicato già avviato, con coda di lavoro vuota, un consumer, timeout HTTP di 2 s e Redis pronto. Lo script ricrea upstream e worker per verificare retry con recupero, `503` e timeout persistenti, arresto durante l'attesa con riconsegna e cache per tentativo. Verifica trace e log, aggiunge due messaggi alla DLQ e ripristina i valori Compose iniziali.
 
 ## Arresto e modifiche al codice
 

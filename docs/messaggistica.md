@@ -95,7 +95,7 @@ Il worker usa `no_ack=False` e due limiti distinti: **prefetch 4** limita le con
 Il callback segue questa sequenza:
 
 1. L'instrumentazione apre il consumer con il contesto estratto. Il callback registra subito la ricezione ed emette `message_received`, con identificativi e flag `redelivered`.
-2. Attende uno slot e valida il body. Ogni tentativo esegue `process_check` dentro il proprio span interno, con cache e HTTP secondo necessità. Il worker rilascia lo slot prima dell'attesa di retry o del settlement.
+2. Attende uno slot e valida il body una volta per consegna. Con un body valido, ogni tentativo esegue `process_check` dentro il proprio span interno e consulta di nuovo la cache se è attiva. Il worker rilascia lo slot prima dell'attesa di retry o del settlement.
 3. In caso di successo registra `message_processed`, invia l'ack e registra `message_acked`.
 4. Per un fallimento terminale registra `processing_failed`, invia `reject(requeue=False)` e registra `message_rejected`. RabbitMQ applica la policy DLQ al reject.
 
@@ -137,7 +137,7 @@ Invio → ricezione copre anche il tempo che precede l'esecuzione del callback d
 
 ## Riconsegna ed errori
 
-Il worker riprova HTTP `502`, `503` e `504`, i timeout di HTTPX, gli errori di rete e gli errori di protocollo provenienti dal server. Gli altri status, i risultati invalidi, gli errori inattesi e i body malformati terminano subito. Il limite predefinito è **tre tentativi per consegna**, con attese di **250 ms** e **500 ms**. La consegna occupa prefetch durante l'attesa e cede lo slot di concorrenza. `lab.attempt` identifica lo span `process_check` e `lab.attempts` conta i tentativi sul consumer. I log `retry_scheduled` includono l'attesa e il tipo di errore, oltre allo stato HTTP quando disponibile.
+Il worker riprova HTTP `502`, `503` e `504`, i timeout di HTTPX, gli errori di rete e gli errori di protocollo provenienti dal server. Gli altri status di errore, i risultati invalidi e gli errori inattesi terminano la consegna appena si presentano. Un body malformato viene rifiutato prima di eseguire `process_check`, con `lab.attempts=0` sul consumer. Il limite predefinito è **tre tentativi per consegna**, con attese di **250 ms** e **500 ms**. La consegna occupa prefetch durante l'attesa e cede lo slot di concorrenza. `lab.attempt` numera gli span `process_check` e `lab.attempts` conta i tentativi sul consumer. I log `retry_scheduled` includono l'attesa e il tipo di errore, oltre allo stato HTTP quando disponibile.
 
 Se il canale originale risulta chiuso prima del prossimo tentativo, il worker registra `retry_interrupted` nel log e nello span consumer. Il motivo è `channel_closed` e il numero riportato corrisponde all'ultimo tentativo eseguito. Il callback termina lasciando la consegna senza settlement. Se aio-pika cancella il callback prima del controllo, lo span riporta `processing_cancelled`.
 

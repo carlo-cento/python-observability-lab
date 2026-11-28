@@ -35,7 +35,7 @@ La separazione tra API e worker permette di accettare lavoro anche quando il con
 
 ## Processi e risorse condivise
 
-API, worker e upstream usano la stessa immagine Python, con comandi di avvio distinti. Il worker è un processo `asyncio` e non espone una porta HTTP. `aio-pika` offre operazioni asincrone leggibili lungo il percorso AMQP; la scelta aiuta gli esercizi successivi sulla concorrenza.
+API, worker, upstream e `rabbitmq-init` usano la stessa immagine Python, con comandi di avvio distinti. Il worker è un processo `asyncio` e non espone una porta HTTP. `aio-pika` offre operazioni asincrone leggibili lungo il percorso AMQP; la scelta aiuta gli esercizi successivi sulla concorrenza.
 
 API e worker aprono ciascuno una connessione al broker e riusano canale e topologia fino allo shutdown. Nell'API queste risorse vivono nel lifespan di FastAPI; nel worker sono gestite da `run_worker`.
 

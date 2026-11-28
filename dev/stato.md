@@ -444,3 +444,83 @@ Confrontati README, roadmap, istruzioni di sviluppo e guida con il checkout `418
 Superati `uv sync --locked`, **159 test unitari**, Ruff, controllo della formattazione e pydocstyle Google, con Python `3.13.17` e `uv 0.13.7`. Superate anche la build del pacchetto con cache locale in modalità offline, la validazione Compose e la verifica dei collegamenti e delle ancore nei 10 file Markdown versionati.
 
 Raccolti **19 casi di integrazione**. Il daemon Docker non era raggiungibile durante la verifica, quindi per l'esecuzione dei test di integrazione, la build Docker e i collaudi in container valgono gli esiti precedenti. Lo stato della CI su GitHub resta quello registrato nelle voci precedenti.
+
+### 28 novembre 2026 — esperimento 1 del passo 6: successo all'ultimo tentativo
+
+Eseguite due prove sullo stack Compose `observability-lab` dal checkout `7c7b7f7`, con cache disattivata, tre tentativi disponibili e upstream a 500 ms. L'API ha risposto `202` in entrambi i casi. Ogni trace aveva 12 span, con un solo consumer e tre `process_check` figli. I log `retry_scheduled` riportavano attese di 250 e 500 ms.
+
+| `503` iniziali | Risposte upstream | Attese misurate tra tentativi | Esito |
+|---|---|---|---|
+| 2 | `503 → 503 → 200` | 250,89 ms e 501,03 ms | Ack al terzo tentativo |
+| 3 | `503 → 503 → 503` | 250,71 ms e 501,11 ms | Reject al terzo tentativo e inoltro in DLQ |
+
+In DLQ sono stati verificati body, identificativi e `x-death` con `reason=rejected` e `count=1`. La quarta chiamata, inviata direttamente a upstream dopo il reject, ha ricevuto `200`. Ripristinati e verificati upstream con zero guasti iniziali e il TTL della cache di 30 s. Lo stack è rimasto avviato con la coda di lavoro vuota, un consumer attivo e il messaggio rifiutato disponibile in DLQ.
+
+### 28 novembre 2026 — esperimento 2 del passo 6: timeout dal lato client e server
+
+Confrontate due prove sullo stack `observability-lab` dal checkout `7c7b7f7`, con cache disattivata, timeout di lettura di 2 s e tre tentativi per consegna. L'API ha risposto `202` in entrambi i casi. Ogni trace aveva 12 span, con tre coppie di span HTTP client e server correlate ai `process_check` e ai log.
+
+| Scenario | Esito delle tre chiamate nel worker | Esito delle tre chiamate in upstream | Durata del consumer |
+|---|---|---|---|
+| `503` dopo 100 ms | `HTTPStatusError`, con risposta `503` | `503` | 1,12 s |
+| `200` dopo 3,5 s | `ReadTimeout` dopo 2,005–2,010 s | `200` dopo circa 3,50 s | 6,78 s |
+
+Nello scenario lento, upstream ha concluso le prime due richieste **1.242,84 ms** e **993,46 ms** dopo l'inizio della chiamata client successiva. L'ultima richiesta è terminata **1.494,29 ms** dopo l'evento `message_rejected` del worker. Entrambe le consegne sono terminate con reject al terzo tentativo. I messaggi pronti in DLQ sono passati da uno a tre. Ripristinati il TTL della cache di 30 s e lo scenario upstream `200` dopo 500 ms. Lo stack è rimasto avviato con la coda di lavoro vuota e un consumer attivo.
+
+### 28 novembre 2026 — esperimento 3 del passo 6: rifiuto immediato e dopo i retry
+
+Eseguite le prove sullo stack Compose dedicato `observability-lab-exp3`, con cache disattivata e upstream a `503` dopo 100 ms. Pubblicato il body malformato `{"code":` sull'exchange `lab.checks` tramite l'API di gestione RabbitMQ. Il worker ha registrato `ValidationError` e `message_rejected` sul solo span consumer, durato **3,23 ms**, con `lab.attempts=0`. Il messaggio valido, inviato tramite `POST /checks` con risposta `202`, ha prodotto tre `503`, due `retry_scheduled` e un rifiuto finale. La seconda trace aveva **12 span**, con `lab.attempts=3` e durata del consumer di **1,12 s**.
+
+Verificati in DLQ i body originali, `message_id` e `correlation_id` per entrambi i messaggi. Ciascuno aveva `x-death.queue=lab.checks.worker`, `reason=rejected` e `count=1`. La lettura con requeue li ha lasciati disponibili. Lo stack dedicato è rimasto avviato con la coda di lavoro vuota, un consumer attivo e due messaggi in DLQ.
+
+### 28 novembre 2026 — esperimento 4 del passo 6: prefetch durante il retry
+
+Confrontati prefetch 1 e 2 sullo stack principale con concorrenza 1, cache disattivata e attesa di retry di 5 s. In entrambe le prove upstream ha risposto `503` alla prima richiesta di A e `200` alle successive, dopo circa 100 ms. Il `POST /checks` di B è partito circa 0,7 s dopo `retry_scheduled` di A.
+
+| Prefetch | Invio → ricezione di B | Attesa locale di B | Inizio `POST` → ack di B |
+|---|---|---|---|
+| 1 | 4.408,81 ms | 0,12 ms | 4.514,20 ms |
+| 2 | 1,63 ms | 0,26 ms | 107,60 ms |
+
+Con prefetch 1, RabbitMQ mostrava un messaggio pronto e una consegna senza ack. Il worker ha ricevuto B **0,69 ms** dopo l'ack di A. Con prefetch 2, B ha ricevuto l'ack **4.188,05 ms** prima dell'inizio del secondo tentativo di A. Correlati tutti e quattro gli ack alle rispettive trace. Ripristinati i valori iniziali di worker e upstream, con coda di lavoro vuota, un consumer attivo e tre messaggi pronti in DLQ.
+
+### 28 novembre 2026 — esperimento 5 del passo 6: cache popolata tra due tentativi
+
+Due richieste distinte hanno usato lo stesso codice nuovo `STEP6-EXP5-F4BA13B4`, con prefetch 2, concorrenza 1, TTL di 30 s e attesa di retry di 5 s. Prima della prova, `PTTL=-2` confermava che la chiave era assente. Al primo tentativo A ha osservato un miss e ha ricevuto `503`. B è partito **674,39 ms** dopo `retry_scheduled`, ha osservato un miss, ha ricevuto `200` e ha scritto il risultato in Redis. Dopo l'ack di B, Redis conteneva il risultato atteso con **29.605 ms** di TTL residuo.
+
+Il `SET` di B è terminato **4.219,48 ms** prima del `GET` del secondo tentativo di A. Il tentativo ha osservato `lab.cache.lookup=hit`, ha eseguito il solo `GET` Redis ed è durato **0,70 ms** prima dell'ack della consegna. Le trace di A e B contenevano rispettivamente **9 e 8 span**. I log di upstream hanno confermato le due chiamate, correlate al `503` di A e al `200` di B. Ripristinata la configurazione iniziale, con coda di lavoro vuota, un consumer attivo e tre messaggi pronti in DLQ.
+
+### 28 novembre 2026 — esperimento 6 del passo 6: arresto durante il retry
+
+Confrontati due arresti del worker sullo stack principale con cache disattivata, retry a 5 s e upstream configurato per un solo `503` iniziale. Gli eventi Docker hanno registrato `SIGTERM` durante l'attesa in entrambe le prove. I due processi sono usciti con codice `0`.
+
+| Tempo concesso al drenaggio | Esito osservato | Consegne e tentativi |
+|---|---|---|
+| 8 s | Ack **4.188,72 ms** dopo `SIGTERM`. Coda di lavoro vuota all'arresto. | Un consumer con due tentativi. |
+| 250 ms | `processing_cancelled` **250,83 ms** dopo `SIGTERM`. Un messaggio pronto e zero consegne senza ack all'arresto. | Due consumer nella stessa trace, uno per consegna, con un tentativo ciascuno. |
+
+Nella seconda prova, al riavvio dello stesso container il worker ha ricevuto lo stesso `message_id` con `redelivered=true`. Il nuovo consumer ha ereditato il producer originale e ha inviato l'ack al tentativo 1. Le trace contenevano rispettivamente **9 e 10 span**. Ripristinati il tempo di drenaggio di 5 s e gli altri valori iniziali, con coda di lavoro vuota, un consumer attivo e tre messaggi pronti in DLQ.
+
+### 28 novembre 2026 — esperimento 7 del passo 6: budget per consegna
+
+Inviato un messaggio sullo stack principale con cache disattivata, upstream sempre a `503`, limite di tre tentativi per consegna e attese di 5 e 10 s. Il worker è stato fermato dopo il primo `retry_scheduled`, con un tempo di drenaggio di 250 ms. Alla chiusura, RabbitMQ mostrava un messaggio pronto e zero consegne senza ack. Il worker è uscito con codice `0`.
+
+Al riavvio dello stesso container, RabbitMQ ha riconsegnato lo stesso `message_id` con `redelivered=true`. Jaeger ha mostrato **16 span** e due consumer figli del producer originale, con `lab.attempts=1` e `lab.attempts=3`. I quattro `process_check` riportavano quattro `503`. Il primo consumer si è chiuso con `processing_cancelled`. Il secondo è durato **15,37 s** e ha registrato `message_rejected` dopo il terzo tentativo.
+
+Verificati il body e gli identificativi nella DLQ, con `x-death.queue=lab.checks.worker`, `reason=rejected` e `count=1`. Ripristinata la configurazione iniziale. Alla fine la coda di lavoro era vuota con un consumer e la DLQ conteneva quattro messaggi, incluso quello appena rifiutato.
+
+### 28 novembre 2026 — esperimento aggiuntivo del passo 6: saturazione del prefetch
+
+Inviato un batch di sei codici distinti sullo stack principale con prefetch 4, concorrenza 2, cache disattivata e upstream sempre a `503` dopo circa 100 ms. L'API ha risposto `202`. Il worker aveva tre tentativi disponibili, con attese di 5 e 10 s.
+
+Tra **0,28 e 5,17 s** dall'inizio del `POST`, i primi quattro messaggi erano tra il primo e il secondo tentativo e nessuno span `process_check` era attivo. Nel campionamento tra **1,04 e 1,26 s**, RabbitMQ riportava **4 Unacked e 2 Ready**. L'elenco diretto dei consumer confermava un consumer con prefetch 4. La prima esecuzione si era interrotta dopo la rilevazione di un conteggio campionato dei consumer pari a zero. La seconda ha usato l'elenco dei consumer registrati per verificare il prefetch.
+
+Solo dopo i primi rifiuti, intorno a **15,39 s**, il worker ha ricevuto i due messaggi rimasti pronti. La trace di **67 span** mostrava i sei rami, con **18 tentativi** e al massimo due `process_check` attivi insieme. L'ultimo rifiuto è avvenuto a **30,82 s**. La DLQ è passata da quattro a dieci messaggi. Ripristinata la configurazione iniziale e verificata la coda di lavoro vuota con un consumer attivo.
+
+### 28 novembre 2026 — verifica di allineamento della documentazione
+
+Confrontati README, roadmap, istruzioni di sviluppo e guida con codice, script di collaudo, configurazione Compose e workflow CI del checkout `7c7b7f7`. Precisati il ruolo di `rabbitmq-init`, l'avvio del worker su Windows, i prerequisiti dei collaudi in container e il comportamento di validazione, retry e cache. Collegata la guida ai risultati degli esperimenti del passo 6. Verificati **194 collegamenti locali**, di cui **94 con ancora**, nei 10 file Markdown versionati.
+
+Superati `uv sync --locked`, **159 test unitari**, **19 test di integrazione** con RabbitMQ e Redis già in esecuzione, Ruff, controllo della formattazione, pydocstyle Google e build di wheel e archivio sorgente. Superata la validazione Compose. L'API su `/docs`, upstream su `/health` e l'interfaccia Jaeger hanno risposto `200` sulle porte predefinite. Ambiente Windows con Python `3.13.17`, `uv 0.13.7` e Compose `5.6.1`.
+
+La sandbox ha negato l'accesso al daemon Docker, quindi per la build Docker e gli script dei passi 1–6 valgono gli esiti precedenti. La verifica della CI ha riguardato il workflow nel repository.

@@ -210,11 +210,11 @@ Lo span HTTP client aiuta a distinguere l'attesa simulata nel worker dall'attesa
 
 ## Forzare errore HTTP e timeout
 
-Impostare [TTL a zero](../dev/sviluppo.md#scenario-redis). Configurare upstream prima con `503` e ritardo di 500 ms, poi con `200` e ritardo di 3500 ms. Ricreare upstream dopo ogni modifica, attendere il suo healthcheck e conservare gli identificativi delle richieste. Seguire la [procedura per lo scenario HTTP](../dev/sviluppo.md#scenario-http-di-upstream).
+Impostare [TTL a zero](../dev/sviluppo.md#scenario-redis) e `LAB_UPSTREAM_FAIL_FIRST_REQUESTS=0`. Configurare upstream prima con `503` e ritardo di 500 ms, poi con `200` e ritardo di 3500 ms. Ricreare upstream dopo ogni modifica, attendere il suo healthcheck e conservare gli identificativi delle richieste. Seguire la [procedura per lo scenario HTTP](../dev/sviluppo.md#scenario-http-di-upstream).
 
 In entrambi i casi l'API risponde `202`, perché la pubblicazione riesce. Con il budget predefinito, seguire tre `process_check` sotto lo stesso consumer e due `retry_scheduled`. Con `503`, il log riporta `HTTPStatusError` e lo stato HTTP. Con il ritardo superiore al timeout compare `ReadTimeout`. Upstream può completare in seguito con `200`. Attendere l'export dei suoi span prima di confrontare le durate.
 
-Alla fine cercare `processing_failed` e `message_rejected` dello stesso messaggio. Nella console RabbitMQ aprire `lab.checks.worker.dlq` e ispezionarlo con l'opzione di requeue, che conserva il messaggio in coda. Confrontare `message_id`, `correlation_id` e `x-death` con i log e la coda di origine.
+Alla fine cercare `processing_failed` e `message_rejected` dello stesso messaggio. Nella console RabbitMQ aprire `lab.checks.worker.dlq` e ispezionarlo con l'opzione di requeue, che conserva il messaggio in coda. Confrontare `message_id`, `correlation_id` e `x-death` con i log e la coda di origine. Ripristinare lo scenario HTTP e il TTL iniziali, poi ricreare upstream e worker.
 
 Per riprodurre il passo 3 sul checkout attuale, eseguire `uv run --locked python -u scripts/verify_step3.py`. Lo script imposta un solo tentativo per consegna e TTL a zero, verifica successo, `503` e timeout e ripristina la configurazione iniziale di worker e upstream. [Prerequisiti del collaudo](../dev/sviluppo.md#collaudo-dei-servizi-in-container)
 
@@ -223,6 +223,8 @@ Per riprodurre il passo 3 sul checkout attuale, eseguire `uv run --locked python
 Con il TTL a zero, impostare `LAB_UPSTREAM_STATUS_CODE=200` e `LAB_UPSTREAM_FAIL_FIRST_REQUESTS=1`, poi ricreare upstream e inviare un solo codice. La prima chiamata riceve `503`, il suo `process_check` termina in errore e il secondo tentativo porta all'ack nella stessa consegna. In Jaeger, i due tentativi sono figli dello stesso consumer. Con TTL di 30 s e un codice nuovo, il primo tentativo fa `GET` Redis e HTTP. Il secondo aggiunge il `SET` dopo il successo. Una richiesta successiva con lo stesso codice osserva un hit.
 
 Per vedere una riconsegna, ricreare upstream nello scenario con il primo `503`. Impostare `LAB_WORKER_RETRY_DELAY_SECONDS=20`, `LAB_SHUTDOWN_TIMEOUT=0.25` e TTL a zero, poi ricreare il worker. Inviare un codice, attendere `retry_scheduled` e fermare subito il worker con `docker compose stop worker`. La consegna torna pronta in RabbitMQ. Al `docker compose start worker`, cercare lo stesso `message_id` con `redelivered=true`, un nuovo consumer nella stessa trace e `lab.attempt=1` sullo span che porta all'ack. Ripristinare le variabili iniziali e ricreare upstream e worker. [Configurazione locale](../dev/sviluppo.md#configurazione)
+
+Il registro del 28 novembre 2026 raccoglie le misure di varianti di queste prove e degli esperimenti su DLQ, saturazione del prefetch e cache popolata tra due tentativi della stessa consegna. [Registro degli esperimenti del passo 6](../dev/stato.md#28-novembre-2026--esperimento-1-del-passo-6-successo-allultimo-tentativo)
 
 ## Osservare hit, miss e scadenza
 
