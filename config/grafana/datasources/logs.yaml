@@ -1,0 +1,19 @@
+apiVersion: 1
+
+datasources:
+  - name: Log del laboratorio
+    uid: lab-logs
+    type: elasticsearch
+    access: proxy
+    url: http://elasticsearch:9200
+    isDefault: true
+    editable: false
+    jsonData:
+      index: lab-application-logs
+      timeField: '@timestamp'
+      logMessageField: Body
+      logLevelField: SeverityText
+      dataLinks:
+        - field: TraceId
+          url: '$LAB_JAEGER_PUBLIC_URL/trace/$${__value.raw}'
+          urlDisplayLabel: Apri in Jaeger

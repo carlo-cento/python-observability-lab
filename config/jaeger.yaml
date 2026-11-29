@@ -1,0 +1,39 @@
+extensions:
+  jaeger_storage:
+    backends:
+      traces:
+        elasticsearch:
+          server_urls: [http://elasticsearch:9200]
+          indices:
+            spans:
+              shards: 1
+              replicas: 0
+            services:
+              shards: 1
+              replicas: 0
+  jaeger_query:
+    storage:
+      traces: traces
+    http:
+      endpoint: 0.0.0.0:16686
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch:
+
+exporters:
+  jaeger_storage_exporter:
+    trace_storage: traces
+
+service:
+  extensions: [jaeger_storage, jaeger_query]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [jaeger_storage_exporter]

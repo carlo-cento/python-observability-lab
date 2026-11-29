@@ -23,7 +23,12 @@ from observability_lab.contracts import (
     ChecksFailed,
     ChecksRequested,
 )
-from observability_lab.logging import configure_logging, log_event
+from observability_lab.logging import (
+    ServiceLogging,
+    ServiceLoggingMiddleware,
+    export_logs,
+    log_event,
+)
 from observability_lab.messaging import Broker, PublicationFailed, open_broker
 from observability_lab.settings import Settings
 from observability_lab.tracing import (
@@ -53,6 +58,7 @@ def create_app(
         Applicazione FastAPI con il percorso ``POST /checks`` registrato.
     """
     settings = settings or Settings()
+    service_logging = ServiceLogging("api")
     provider = tracer_provider or create_provider("api")
     tracer = provider.get_tracer(__name__)
 
@@ -69,8 +75,8 @@ def create_app(
         Yields:
             Il controllo a FastAPI mentre l'applicazione serve richieste.
         """
-        configure_logging("api")
         async with AsyncExitStack() as stack:
+            await stack.enter_async_context(export_logs(service_logging, settings))
             if tracer_provider is None:
                 await stack.enter_async_context(export_traces(provider, settings))
             stack.enter_context(instrument_amqp(provider))
@@ -81,6 +87,7 @@ def create_app(
             yield
 
     application = FastAPI(title="Observability Lab", lifespan=lifespan)
+    application.add_middleware(ServiceLoggingMiddleware, service=service_logging)
 
     @application.post(
         "/checks",

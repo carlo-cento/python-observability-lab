@@ -2,7 +2,7 @@
 
 Questo è il riferimento operativo per avanzamento, prossimo incremento e decisioni aperte. La [roadmap](progetto.md) descrive l'intero percorso; la [guida](../docs/README.md) spiega ciò che è implementato.
 
-## Incrementi completati
+## Incrementi implementati
 
 | Passo | Risultato |
 |---|---|
@@ -13,6 +13,7 @@ Questo è il riferimento operativo per avanzamento, prossimo incremento e decisi
 | 4 — Più lavori insieme | Batch da 1 a 20 codici, esiti parziali/certi/incerti, prefetch distinto dal semaforo degli handler e instrumentazione automatica aio-pika senza duplicazioni |
 | 5 — Cache | Risultati validati in Redis con TTL per codice, span per comando e fallback HTTP in caso di guasto della cache |
 | 6 — Guasti e riconsegna | Retry con attesa nel worker, policy RabbitMQ per la DLQ e trace per tentativo e consegna |
+| 7 — Log correlati | Log OTLP da API, worker e upstream. Elasticsearch conserva i log e le trace di Jaeger. Verificati il grafico del volume dei log e il clic da Grafana Explore alla trace in Jaeger |
 
 `process_check` usa la cache oppure consulta upstream. L'ack segue un risultato valido. Una richiesta batch produce rami distinti nella stessa trace e i log JSON riportano gli ID applicativi e di tracing quando disponibili. Prefetch 4 e concorrenza 2 separano consegne senza settlement e handler attivi.
 
@@ -26,13 +27,13 @@ Il workflow è configurato per push a `main`, pull request e avvio manuale. L'8 
 
 Al completamento del passo 2 è stata realizzata la **trace unica tra HTTP, pubblicazione AMQP, consumo e handler**. Il tratto HTTP usa l'instrumentazione ufficiale FastAPI, senza gli span ASGI `send` e `receive`; AMQP usava span manuali e propagatore W3C, sostituiti al passo 4. Il consumer eredita il producer remoto e ripristina il contesto all'uscita, anche su errore o cancellazione.
 
-Versioni risolte e installate: OpenTelemetry API/SDK/exporter HTTP `1.45.1`, instrumentazione FastAPI e convenzioni `0.66b1`. Collector core `0.165.0` e Jaeger `2.23.0` sono fissati anche tramite digest. Configurazione e timeout sono in [sviluppo locale](sviluppo.md#configurazione).
+Al passo 2 le versioni erano OpenTelemetry API/SDK/exporter HTTP `1.45.1`, instrumentazione FastAPI e convenzioni `0.66b1`, Collector core `0.165.0` e Jaeger `2.23.0`. Le immagini erano fissate anche tramite digest. [Configurazione e timeout attuali](sviluppo.md#configurazione)
 
-Provider distinti `api` e `worker`, campionamento completo, batch in background e shutdown fuori dall'event loop. L'importazione dell'API non avvia exporter o thread. Un Collector indisponibile non impedisce il lavoro applicativo; buffer e storage Jaeger restano in memoria e non garantiscono la conservazione delle trace.
+Il passo 2 ha introdotto provider distinti per `api` e `worker`, campionamento completo, batch in background e shutdown fuori dall'event loop. L'importazione dell'API lascia l'avvio dell'exporter al lifespan. Il lavoro applicativo proseguiva con il Collector indisponibile. Buffer e storage Jaeger erano in memoria.
 
 Invio, ricezione, inizio e fine elaborazione sono osservabili nelle trace. La stima invio → ricezione comprende trasporto e attesa nel broker; timestamp invalidi fanno omettere la stima senza scartare il messaggio. Gli [esperimenti](../docs/esperimenti.md#leggere-la-trace-unica) spiegano tempi, controllo negativo e guasto del Collector.
 
-Conservate le garanzie del passo 1 e, allora, il contratto HTTP singolo. L'instrumentazione automatica di `aio-pika` è stata rinviata fino alle verifiche del passo 4; il trasporto centralizzato dei log resta al passo 7.
+Il passo 2 ha mantenuto le garanzie del passo 1 e il contratto HTTP singolo. L'instrumentazione automatica di `aio-pika` è arrivata al passo 4 e il trasporto centralizzato dei log al passo 7.
 
 ## Passo 3 completato
 
@@ -66,16 +67,20 @@ Il worker usa fino a tre tentativi per consegna con attese predefinite di 250 e 
 
 Compose prepara `lab.checks.worker.dlq` e applica la policy alla coda classica esistente. La DLQ raccoglie gli esiti terminali con body, identificativi e `x-death`. Il simulatore upstream può restituire `503` sulle prime richieste valide per rendere ripetibile il recupero. [Esperimenti](../docs/esperimenti.md#osservare-recupero-e-riconsegna)
 
-## Prossimo incremento — passo 7
+## Passo 7 completato
 
-Inviare i log strutturati al Collector e verificare che mantengano gli identificativi di richiesta, messaggio e tracing. Integrare Elasticsearch per log e storage delle trace e verificare in Grafana il passaggio da un log di errore alla trace in Jaeger. [Roadmap](progetto.md#piano-di-realizzazione)
+API, worker e upstream esportano via OTLP gli eventi prodotti con `log_event` e continuano a scrivere JSON su stdout. Collector Contrib `0.165.0` salva i log in Elasticsearch `8.19.26`. Jaeger `2.23.0` usa lo stesso Elasticsearch come storage delle trace. Grafana `13.3.2` interroga `lab-application-logs` e ricava l'indirizzo Jaeger da `TraceId`. Compose fissa le quattro immagini per digest. [Architettura](../docs/architettura.md#esportazione-e-consultazione-della-telemetria) · [Immagini Compose](../compose.yaml)
+
+## Prossimo incremento — passo 8
+
+Il passo 8 consolida la CI e verifica la riproducibilità degli esperimenti da un checkout pulito. [Roadmap](progetto.md#piano-di-realizzazione)
 
 ## Decisioni da prendere quando serviranno
 
 | Quando | Decisione |
 |---|---|
 | Esercizio facoltativo | Idempotenza su `message_id`, rinviata a un incremento dedicato |
-| Passo 7 | Trasporto dei log: provare OTLP diretto e verificare i campi strutturati; valutare raccolta del JSON se serve |
+| Esercizio facoltativo | Valutare `structlog` per riusare i campi di contesto |
 | Solo se utile agli esercizi | Endpoint per recuperare i risultati |
 
 ## Registro dei collaudi applicativi
@@ -524,3 +529,75 @@ Confrontati README, roadmap, istruzioni di sviluppo e guida con codice, script d
 Superati `uv sync --locked`, **159 test unitari**, **19 test di integrazione** con RabbitMQ e Redis già in esecuzione, Ruff, controllo della formattazione, pydocstyle Google e build di wheel e archivio sorgente. Superata la validazione Compose. L'API su `/docs`, upstream su `/health` e l'interfaccia Jaeger hanno risposto `200` sulle porte predefinite. Ambiente Windows con Python `3.13.17`, `uv 0.13.7` e Compose `5.6.1`.
 
 La sandbox ha negato l'accesso al daemon Docker, quindi per la build Docker e gli script dei passi 1–6 valgono gli esiti precedenti. La verifica della CI ha riguardato il workflow nel repository.
+
+### 28 novembre 2026 — collaudo del passo 7
+
+Verificati `uv sync --locked`, **162 test unitari**, **19 test di integrazione** con RabbitMQ e Redis reali, Ruff, formattazione, pydocstyle Google, build di wheel e archivio sorgente e validazione Compose. Il backend di build è stato risolto dalla cache con `uv build --offline` dopo il blocco di rete della sandbox. Verificati anche **203 collegamenti locali**, di cui **99 con ancora**.
+
+Costruita l'immagine del laboratorio e avviato lo stack isolato `observability-lab-step7` su porte dedicate. Il collaudo verifica una risposta `202`, tre `503` da upstream, un reject in DLQ e la corrispondenza fra `request_id`, `message_id`, trace e span consumer nei log indicizzati. Log e trace rimangono accessibili dopo la ricreazione di Elasticsearch e Jaeger con lo stesso volume. Verificati anche `202` e ack su stdout con Collector fermo e il ritorno di entrambi i segnali per una nuova richiesta dopo il riavvio.
+
+La query via API di Grafana ha restituito `processing_failed` con il `TraceId` atteso. L'indirizzo ricavato dal data link ha risposto `200` sulla porta Jaeger rimappata. Il controllo nel browser è stato completato durante la revisione successiva.
+
+### 28 novembre 2026 — verifica in Explore durante la revisione
+
+Sullo stack dedicato già in esecuzione, la query per `message_id` ha mostrato `processing_failed`. Il link del campo `TraceId` ha aperto Jaeger sulla porta `36686` con la stessa trace, 12 span e tre tentativi del worker. Lo `SpanId` del log corrispondeva al consumer. Il grafico **Logs volume** ha restituito un errore perché Elasticsearch mappa `SeverityText` come `text`. La stessa aggregazione su `SeverityText.keyword` è riuscita.
+
+Ripetuti con esito positivo **162 test unitari**, **19 test di integrazione** con RabbitMQ e Redis dello stack dedicato, Ruff, controllo della formattazione, pydocstyle Google, build del pacchetto e validazione Compose. La verifica in Explore ha riusato i dati del collaudo precedente.
+
+### 28 novembre 2026 — correzione del volume dei log
+
+Su un Elasticsearch temporaneo con indice nuovo, il template ha mappato `SeverityText` come `keyword` e l'aggregazione ha contato un evento `WARNING`. Sullo stack dedicato con l'indice esistente, l'aggiornamento del mapping ha conservato il log usato nella revisione. Explore ha mostrato `warning` con totale 1 e il livello `WARN` sulla riga. La verifica via API ha confermato conteggio, riga e destinazione Jaeger. Superati validazione Compose, Ruff, formattazione e pydocstyle sullo script di collaudo.
+
+### 28 novembre 2026 — isolamento dei log e label Jaeger
+
+Due test con API e upstream nello stesso processo hanno verificato l'attribuzione degli eventi su stdout e via OTLP. L'API esporta prima, durante e dopo il lifespan di upstream, anche quando upstream usa solo stdout. Superati **164 test unitari**, **19 test di integrazione** con RabbitMQ e Redis, Ruff, formattazione, pydocstyle, build del pacchetto e validazione Compose.
+
+Ricostruito lo stack dedicato e completato `verify_step7.py`, incluse la persistenza dopo ricreazione e la ripresa dopo il fermo del Collector. In Explore il nuovo log di errore mostrava **Apri in Jaeger** sotto `TraceId`. Il clic ha aperto la trace dello stesso errore con 12 span e tre tentativi del worker.
+
+### 28 novembre 2026 — correzioni al mapping dei codici e a stdout
+
+Verificato l'inizializzatore di Compose su quattro indici temporanei in Elasticsearch `8.19.26`: uno nuovo e tre esistenti, rispettivamente con `code` assente, `date` e `text`. Tutti hanno accettato i log dei codici `2026-01-02` e `ABC123`, con ricerca per `message_id` e aggregazione per livello. I documenti preesistenti sono rimasti consultabili. Su un indice con `code` già di tipo `date`, il documento restituisce il codice originale anche quando quel valore viene escluso dall'indicizzazione del campo. [Configurazione](sviluppo.md#avvio-dei-servizi)
+
+Il test di regressione per stdout verifica un solo JSON per evento con due servizi attivi, il ripristino dell'handler allo shutdown e la consegna all'altro stream. Superati **165 test unitari**, **19 di integrazione** con RabbitMQ e Redis, Ruff, pydocstyle, build del pacchetto e validazione Compose. L'accesso al daemon Docker era bloccato in sandbox. Il collaudo integrale con ricreazione dei container resta quello della verifica precedente.
+
+### 28 novembre 2026 — allineamento della documentazione del passo 7
+
+Confrontati README, roadmap, guida e procedure con i sorgenti, gli script di collaudo, Compose, le configurazioni di telemetria e il workflow CI. La revisione include le modifiche del passo 7 presenti nel working tree a partire da `2ca6501`. Aggiornati il percorso di log e trace, la mappa delle funzioni e la prova in Grafana Explore. Aggiunto un esempio PowerShell per eseguire il collaudo del passo 7 su uno stack dedicato. Il prossimo incremento resta il passo 8.
+
+Superati `uv sync --locked --offline`, **165 test unitari**, **19 test di integrazione** con RabbitMQ e Redis già avviati, Ruff, controllo della formattazione, pydocstyle Google e build offline di wheel e archivio sorgente. Ambiente Windows con Python `3.13.17`, `uv 0.13.7` e Compose `5.6.1`. Verificati **206 collegamenti locali**, di cui **100 con ancora**, nei 10 file Markdown versionati. Compose ha validato sia la configurazione predefinita sia l'esempio dedicato, comprese le porte e l'URL pubblico di Jaeger.
+
+Il daemon Docker era inaccessibile dalla sandbox. Per il collaudo in container e il clic nel browser da Grafana a Jaeger valgono gli esiti del passo 7 riportati sopra.
+
+### 29 novembre 2026 — esperimenti didattici del passo 7
+
+Eseguite sette prove Compose sulle modifiche locali del passo 7 a partire da `2ca6501`. Le query e le trace sono state verificate tramite le API di Grafana, Elasticsearch e Jaeger. Per il rifiuto terminale sono stati verificati anche il volume dei log e la destinazione del link **Apri in Jaeger**. [Guida aggiornata](../docs/esperimenti.md#confrontare-i-log-di-docker-e-grafana)
+
+| Prova | Esito osservato |
+|---|---|
+| Richiesta riuscita | `202` e ack al primo tentativo. Undici righe Docker riconducibili alla richiesta, tra cui due access log e un log HTTPX. Explore ha restituito 4 eventi per `message_id` e 8 per `TraceId`. Questi ultimi corrispondevano a 5 degli 8 span. |
+| Rifiuto terminale | `202`, tre risposte upstream `503` e un `processing_failed` di livello `WARNING`. La trace aveva 12 span. Lo `SpanId` del log corrispondeva al consumer. In DLQ lo stesso messaggio aveva `x-death.reason=rejected`. |
+| Retry riuscito | Un `503`, `retry_scheduled` con attesa di 250 ms e `200` al secondo tentativo. Un consumer con due tentativi, ack e DLQ vuota. |
+| Batch con codice ripetuto | Tre `message_id` e tre ack per `OBS-A`, `OBS-B`, `OBS-A`. Explore ha restituito 12 log per `request_id`, 4 per ciascun `message_id` e 21 per `TraceId`. La trace aveva 19 span e la seconda occorrenza di `OBS-A` ha trovato un hit in Redis. |
+| Collector fermo e riavviato | Durante il fermo, `202` e ack su Docker. La trace in Jaeger rispondeva `404` e l'ack era assente dall'indice. Dopo il riavvio sono comparsi 4 log e 4 span del worker per la prima richiesta. Una seconda richiesta ha prodotto 8 log e 8 span tra API, worker e upstream. I log Docker hanno mostrato errori di export nei tre servizi. |
+| Persistenza | Ricreati Elasticsearch e Jaeger con nuovi ID container e lo stesso volume Elasticsearch. La query ha restituito lo stesso `processing_failed` e Jaeger gli stessi 12 span del rifiuto originale. |
+| Mapping nuovo | Inviato prima `2026-01-02`, poi `ABC123`, entrambi con `202` e ack. Ricerca esatta su `code.keyword` riuscita con 7 log per codice. **Logs volume** ha contato 14 eventi `INFO` usando `SeverityText`. |
+
+Grafana era sulla porta `3000` per la prima prova, `23000` per rifiuto e persistenza, `33000` per il retry riuscito, `43000` per batch e fermo del Collector e `53000` per il mapping nuovo. Al termine, i cinque datasource rispondevano e i log del batch erano ancora disponibili dopo il fermo. I risultati descrivono queste prove. Per i test e i collaudi completi valgono le verifiche registrate il 28 novembre.
+
+### 29 novembre 2026 — timeout HTTP con log centralizzati
+
+Ripetuta la [prova del timeout](../docs/esperimenti.md#forzare-errore-http-e-timeout) sullo stack `observability-lab-exp2` del passo 7, con cache disattivata, timeout di lettura di 2 s e upstream a `200` dopo 3,5 s. L'API ha risposto `202`. Jaeger ha mostrato 12 span con tre tentativi dello stesso consumer. In Grafana, una sola query per `TraceId` ha restituito nove log, tra cui due `retry_scheduled`, `processing_failed` con `ReadTimeout`, `message_rejected` e tre `lookup_completed` con `200`.
+
+Gli span client sono durati tra 2,01 e 2,18 s e quelli di upstream circa 3,5 s ciascuno. L'ultimo span di upstream si è chiuso 1.482 ms dopo `message_rejected`. Verificato lo stesso messaggio in DLQ, cresciuta da uno a due messaggi. Ripristinato upstream a `503` dopo 500 ms.
+
+### 29 novembre 2026 — fermo del solo Jaeger
+
+Fermato Jaeger sullo stack `observability-lab-exp4` con Collector ed Elasticsearch attivi. Per un codice nuovo l'API ha risposto `202` e il worker ha registrato l'ack su Docker. Durante il fermo, Grafana sulla porta `43000` restituiva otto log di API, worker e upstream per il nuovo `TraceId`. Il relativo URL Jaeger era irraggiungibile.
+
+Dopo il riavvio, entro circa 8 s dalla disponibilità dell'API Jaeger, lo stesso URL rispondeva `200` e la trace conteneva otto span. Lo `SpanId` dell'ack coincideva con quello del consumer. Il Collector ha registrato quattro messaggi di retry per l'export verso Jaeger. I log restavano consultabili in Grafana. [Percorso dei due segnali](../docs/architettura.md#esportazione-e-consultazione-della-telemetria)
+
+### 29 novembre 2026 — verifica della documentazione prima del commit del passo 7
+
+Confrontati guida, roadmap e procedure con i sorgenti, gli script, Compose e il workflow CI. Aggiornato il glossario al passo 7, chiarite le differenze tra la configurazione introdotta al passo 2 e quella attuale e riportate nella guida le istruzioni per osservare il timeout HTTP e il fermo di Jaeger. Verificati **224 collegamenti locali**, di cui **118 con ancora**, nei 10 file Markdown versionati.
+
+Superati `uv sync --locked --offline`, **165 test unitari**, **19 test di integrazione** con RabbitMQ e Redis già attivi, Ruff, controllo della formattazione, pydocstyle Google e build offline di wheel e archivio sorgente. Compose ha validato sia la configurazione predefinita sia quella dello stack dedicato. Il daemon Docker era inaccessibile dalla sandbox. Per le prove in container valgono gli esiti già registrati per il passo 7.

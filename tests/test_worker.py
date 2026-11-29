@@ -217,7 +217,6 @@ async def test_worker_reuses_http_client_and_drains_before_closing(
 
     monkeypatch.setattr(worker_module, "open_http_client", shared_client)
     monkeypatch.setattr(worker_module, "open_broker", shared_broker)
-    monkeypatch.setattr(worker_module, "configure_logging", lambda service: None)
     broker.queue.consume.side_effect = consume
     stop = asyncio.Event()
     running = asyncio.create_task(
@@ -281,7 +280,6 @@ async def test_startup_failure_closes_http_client(
 
     monkeypatch.setattr(worker_module, "open_http_client", shared_client)
     monkeypatch.setattr(worker_module, "open_broker", failing_broker)
-    monkeypatch.setattr(worker_module, "configure_logging", lambda service: None)
     with pytest.raises(ConnectionError):
         await worker_module.run_worker(
             broker.settings, asyncio.Event(), tracer_provider=tracing[0]["worker"]
@@ -304,7 +302,6 @@ async def test_worker_with_zero_ttl_skips_redis(
         yield broker
 
     monkeypatch.setattr(worker_module, "open_broker", shared_broker)
-    monkeypatch.setattr(worker_module, "configure_logging", lambda service: None)
     stop = asyncio.Event()
     stop.set()
     await worker_module.run_worker(

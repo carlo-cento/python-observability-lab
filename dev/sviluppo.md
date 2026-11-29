@@ -59,7 +59,7 @@ Su un nuovo checkout o dopo un cambio di macchina, seguire questa sequenza prima
 
 ## Avvio dei servizi
 
-API, worker, upstream, RabbitMQ, Redis, Collector e Jaeger girano in container separati. API, worker, upstream e l'inizializzatore `rabbitmq-init` usano la stessa immagine Python. `uv` serve localmente per test, lint e build.
+API, worker, upstream, RabbitMQ, Redis, Collector, Jaeger, Elasticsearch e Grafana girano in container separati. API, worker, upstream e l'inizializzatore `rabbitmq-init` usano la stessa immagine Python. `uv` serve localmente per test, lint e build. Per Elasticsearch su Docker Desktop, verificare che Docker disponga di almeno 4 GB di memoria. Se Elasticsearch segnala un `vm.max_map_count` insufficiente, seguire le istruzioni per Docker Desktop e WSL 2. [Prerequisiti Elasticsearch](https://www.elastic.co/guide/en/elasticsearch/reference/8.19/docker.html)
 
 Su Windows, eseguire il worker nel container Linux. L'avvio diretto registra `SIGINT` e `SIGTERM` con `loop.add_signal_handler`, che nell'event loop di Windows solleva `NotImplementedError`.
 
@@ -70,19 +70,25 @@ docker compose ps
 docker compose logs -f api worker
 ```
 
-Il primo avvio scarica immagini e dipendenze. Dopo il controllo di salute di RabbitMQ, `rabbitmq-init` dichiara le code e verifica che la policy attiva sulla coda di lavoro instradi verso la DLQ. API e worker partono dopo l'uscita con codice `0` dell'inizializzatore. Il worker attende anche upstream. L'avvio completo include Redis e il worker apre le connessioni Redis al primo comando. `broker_connected`, `worker_started` e `Application startup complete` segnalano che i servizi sono pronti. Interrompere il comando di lettura dei log con Ctrl+C.
+Il primo avvio scarica immagini e dipendenze. Dopo il controllo di salute di RabbitMQ, `rabbitmq-init` dichiara le code e verifica che la policy attiva sulla coda di lavoro instradi verso la DLQ. API e worker partono dopo l'uscita con codice `0` dell'inizializzatore. Il worker attende anche l'healthcheck di upstream. L'avvio completo include Redis e il worker apre le connessioni Redis al primo comando. `broker_connected`, `worker_started` e `Application startup complete` segnalano che API e worker sono pronti. Interrompere il comando di lettura dei log con Ctrl+C.
 
-Per aggiornare uno stack del passo 5, fermare API e worker con `docker compose stop api worker`, poi usare `docker compose up --build -d`. L'inizializzazione si può ripetere sulla stessa coda e sullo stesso volume, anche con messaggi in attesa. In caso di errore leggere `docker compose logs rabbitmq-init` e verificare l'accesso all'API di gestione con l'utente del broker.
+Jaeger attende che Elasticsearch sia healthy. `elasticsearch-init` attende lo stesso controllo e prepara il mapping dell'indice `lab-application-logs`. Collector e Grafana attendono che l'inizializzatore termini con codice `0`. Su un indice nuovo `SeverityText` è `keyword`. Se l'indice esistente lo ha già come `text`, l'inizializzatore abilita `fielddata` sul solo livello, che nel laboratorio ha pochi valori. L'aggiornamento conserva i log indicizzati. In caso di errore leggere `docker compose logs elasticsearch-init`. [Configurazione Compose](../compose.yaml)
+
+Il mapping dichiara `code` come testo anche quando il primo valore ha il formato di una data. Se un indice preesistente ha già `code` come `date`, l'inizializzatore abilita `ignore_malformed` per quel campo. I nuovi log restano consultabili per `message_id` e mostrano il codice originale. In quell'indice il filtro per `code` continua a operare sui soli valori compatibili con una data.
+
+Per aggiornare uno stack precedente, fermare API e worker con `docker compose stop api worker`, poi usare `docker compose up --build -d`. L'inizializzazione si può ripetere sulla stessa coda e sullo stesso volume, anche con messaggi in attesa. In caso di errore leggere `docker compose logs rabbitmq-init` e verificare l'accesso all'API di gestione con l'utente del broker. Dal passo 7 i dati già indicizzati rimangono in `elasticsearch-data`. Le trace del precedente backend in memoria erano disponibili solo finché il vecchio processo Jaeger restava in esecuzione.
 
 Se il log riporta `Policy DLQ inattiva`, controllare nella console RabbitMQ la policy attiva indicata dal messaggio. Per una policy dedicata alla coda di lavoro, aggiungere `dead-letter-exchange` con valore `""` e `dead-letter-routing-key` con il nome della DLQ indicata. Se la policy copre più code, usare una policy specifica a priorità maggiore che combini le impostazioni necessarie per la coda di lavoro e l'instradamento verso la sua DLQ. Poi rilanciare `docker compose up -d`.
 
-Se Redis è indisponibile all'avvio, selezionare i servizi del flusso applicativo e del tracing. Compose include automaticamente RabbitMQ, `rabbitmq-init`, upstream e Jaeger.
+Se Redis è indisponibile all'avvio, selezionare i servizi applicativi e Grafana con il Collector. Compose include automaticamente RabbitMQ, `rabbitmq-init`, upstream, Jaeger ed Elasticsearch.
 
 ```sh
-docker compose up -d --build api worker otel-collector
+docker compose up -d --build api worker otel-collector grafana
 ```
 
 Con Redis fermo, il worker consulta upstream via HTTP. Dopo aver risolto il problema, avviare Redis con `docker compose up -d redis`. Il worker riprende a popolare e leggere la cache durante le consegne successive.
+
+Se i servizi di telemetria sono indisponibili, `docker compose up -d --build api worker redis` avvia il flusso applicativo. Gli eventi rimangono consultabili con `docker compose logs`. Per riprendere la raccolta centralizzata avviare `docker compose up -d otel-collector grafana`.
 
 | Accesso con i valori predefiniti | Indirizzo |
 |---|---|
@@ -94,7 +100,9 @@ Con Redis fermo, il worker consulta upstream via HTTP. Dopo aver risolto il prob
 | Redis sul computer | `127.0.0.1:6379` |
 | Redis nel worker Compose | `redis:6379` |
 | Jaeger UI | [localhost:16686](http://localhost:16686) |
-| OTLP HTTP sul computer | `127.0.0.1:4318/v1/traces` |
+| Grafana Explore | [localhost:3000/explore](http://localhost:3000/explore), accesso locale anonimo |
+| API Elasticsearch | `127.0.0.1:9200` |
+| OTLP HTTP sul computer | `127.0.0.1:4318/v1/traces` e `127.0.0.1:4318/v1/logs` |
 
 Le porte sono pubblicate solo su localhost. Nei container `localhost` indica il container stesso; il worker non espone una porta HTTP. Per inviare una richiesta e seguirla fino all'ack, usare gli [esperimenti guidati](../docs/esperimenti.md).
 
@@ -104,9 +112,9 @@ I default consentono l'avvio senza creare file locali. Per personalizzarli, copi
 
 [Settings](../src/observability_lab/settings.py) nei processi Python locali legge variabili d'ambiente, file `.env` e default, in questo ordine di precedenza. I test di integrazione usano questa configurazione; `LAB_AMQP_URL` deve quindi puntare al broker dal computer.
 
-Compose usa `.env` per sostituire i valori in [compose.yaml](../compose.yaml), ma passa ai container soltanto le variabili dichiarate in `environment`. API e worker ricevono l'URL AMQP costruito con `RABBITMQ_USER` e `RABBITMQ_PASSWORD` e l'endpoint OTLP interno fisso. Cambiare `LAB_AMQP_URL` o `LAB_OTLP_TRACES_ENDPOINT` sul computer non modifica questi due indirizzi nei container. Il file `.env` locale non viene copiato nell'immagine.
+Compose usa `.env` per sostituire le variabili dichiarate in [compose.yaml](../compose.yaml). API e worker ricevono l'URL AMQP costruito con `RABBITMQ_USER` e `RABBITMQ_PASSWORD`. Gli endpoint OTLP nei container puntano al Collector interno. Le impostazioni degli endpoint nella tabella contrassegnate come locali valgono per processi Python lanciati dal computer.
 
-Anche upstream usa l'endpoint OTLP interno; il worker riceve l'indirizzo fisso `http://upstream:8000`. `LAB_UPSTREAM_BASE_URL` serve ai processi locali, senza modificare quell'indirizzo nei container. Upstream non riceve configurazione AMQP e non dipende dal broker.
+Anche upstream usa gli endpoint OTLP interni. Il worker riceve l'indirizzo `http://upstream:8000` in Compose. `LAB_UPSTREAM_BASE_URL` serve ai processi locali.
 
 | Impostazione | Default | Significato |
 |---|---|---|
@@ -125,8 +133,11 @@ Anche upstream usa l'endpoint OTLP interno; il worker riceve l'indirizzo fisso `
 | `LAB_MANAGEMENT_PORT` | `15672` | Porta della console RabbitMQ sul computer |
 | `LAB_BROKER_MANAGEMENT_URL` | `http://127.0.0.1:<LAB_MANAGEMENT_PORT>` | Base URL per l'inizializzatore della DLQ e i test. Compose usa `http://rabbitmq:15672` |
 | `LAB_OTLP_TRACES_ENDPOINT` locale | `http://127.0.0.1:4318/v1/traces` | URL HTTP completo dell'exporter; Compose usa `http://otel-collector:4318/v1/traces` |
+| `LAB_OTLP_LOGS_ENDPOINT` locale | Assente | URL HTTP completo, per esempio `http://127.0.0.1:4318/v1/logs`. Compose usa `http://otel-collector:4318/v1/logs` |
 | `LAB_OTLP_HTTP_PORT` | `4318` | Porta OTLP pubblicata dal Collector sul computer |
-| `LAB_JAEGER_PORT` | `16686` | Porta della UI e dell'API di lettura Jaeger sul computer |
+| `LAB_JAEGER_PORT` | `16686` | Porta della UI e dell'API Jaeger, usata anche nel link di Grafana |
+| `LAB_GRAFANA_PORT` | `3000` | Porta di Grafana sul computer |
+| `LAB_ELASTICSEARCH_PORT` | `9200` | Porta dell'API Elasticsearch sul computer |
 | `LAB_UPSTREAM_BASE_URL` locale | `http://127.0.0.1:8001` | Indirizzo di upstream; Compose usa `http://upstream:8000` |
 | `LAB_UPSTREAM_TIMEOUT` | `2` s | Timeout positivo e finito per ciascuna fase HTTP del worker |
 | `LAB_UPSTREAM_DELAY_MS` | `500` ms | Ritardo intero non negativo prima della risposta di consultazione |
@@ -143,15 +154,15 @@ Se si cambiano porta AMQP o credenziali, aggiornare anche l'URL dei test locali.
 
 Nei processi locali si possono impostare exchange, coda e routing key con `LAB_EXCHANGE_NAME`, `LAB_QUEUE_NAME` e `LAB_ROUTING_KEY`. Per personalizzare la topologia dei container dichiararle nell'ambiente condiviso di API, worker e `rabbitmq-init` in `compose.yaml`. Con processi Python locali, preparare la DLQ con `uv run --locked python -m observability_lab.broker_setup`. Il comando usa credenziali e virtual host di `LAB_AMQP_URL`, con un utente abilitato a dichiarare policy tramite l'API di gestione. [Topologia AMQP](../docs/messaggistica.md#topologia-e-contenuto-amqp)
 
-Compose concede 20 secondi ad API, worker e upstream per l'arresto, 30 a RabbitMQ. Il tracing configura un timeout HTTP di due secondi, che non impone una durata totale della risposta se continuano ad arrivare dati. Lo shutdown attende per cinque secondi un thread daemon dedicato; alla scadenza registra `tracing_shutdown_timeout` e consente l'uscita del processo, rinunciando alle trace residue. L'executor di asyncio esegue soltanto questa attesa limitata. Se si aumentano i timeout, adeguare anche `stop_grace_period`. I processi Python ricevono direttamente SIGTERM, senza una shell intermedia.
+Compose concede 20 secondi ad API, worker e upstream per l'arresto, 30 a RabbitMQ ed Elasticsearch. Il processo attende fino a cinque secondi per il drenaggio del provider delle trace e poi fino a cinque secondi per quello dei log. Alla scadenza si registra `tracing_shutdown_timeout` o `logging_shutdown_timeout` e il processo può uscire. Se si aumentano i timeout, adeguare anche `stop_grace_period`. I processi Python ricevono direttamente SIGTERM.
 
-L'export usa HTTP/protobuf con `BatchSpanProcessor`, batch e coda di 256 span e invio ogni secondo. I servizi registrano tutte le trace; non configurano esportazione di metriche o log. Collector e Jaeger non sono prerequisiti per aprire il broker: un guasto della telemetria può perdere trace ma non deve impedire pubblicazione e consumo. I buffer e lo storage Jaeger sono in memoria.
+L'export OTLP usa HTTP/protobuf, con una coda di 256 elementi per segnale, invio ogni secondo e timeout HTTP di due secondi. Collector indisponibile comporta possibile perdita della telemetria accodata. Pubblicazione, consumo e log JSON su stdout proseguono.
 
-Le versioni fissate sono OpenTelemetry API/SDK/exporter HTTP `1.45.1`, instrumentazioni FastAPI, HTTPX e aio-pika `0.66b1`, `httpx 0.28.1`, Collector core `0.165.0` e Jaeger `2.23.0`. SDK e instrumentazioni richiedono le convenzioni `0.66b1`; non aggiornare isolatamente questi pacchetti. La configurazione del Collector è in [config/otel-collector.yaml](../config/otel-collector.yaml).
+Le versioni fissate sono OpenTelemetry API/SDK/exporter HTTP `1.45.1`, instrumentazioni FastAPI, HTTPX e aio-pika `0.66b1`, `httpx 0.28.1`, Collector Contrib `0.165.0`, Jaeger `2.23.0`, Elasticsearch `8.19.26` e Grafana OSS `13.3.2`. Aggiornare SDK e instrumentazioni insieme alle convenzioni compatibili. Elasticsearch gira in modalità single-node con sicurezza disattivata nel laboratorio locale. Grafana usa la sorgente `Log del laboratorio` per Explore. [Collector](../config/otel-collector.yaml) · [Jaeger](../config/jaeger.yaml) · [Datasource](../config/grafana/datasources/logs.yaml)
 
 Il worker riceve da Compose entrambi i limiti, indipendenti: il prefetch controlla le consegne senza settlement e la concorrenza gli handler. Modificarli nell'ambiente o in `.env`, poi ricreare soltanto il worker con `docker compose up -d --no-deps --force-recreate worker`. `restart` non rilegge l'ambiente. I valori effettivi compaiono in `worker_started`; gli [esperimenti](../docs/esperimenti.md#confrontare-prefetch-e-concorrenza) spiegano il confronto.
 
-Se si cambia `LAB_OTLP_HTTP_PORT`, adeguare l'endpoint dei processi Python locali; quello interno di Compose resta invariato. Dopo un riavvio di Jaeger occorre generare nuove trace.
+Se si cambia `LAB_OTLP_HTTP_PORT`, adeguare gli URL OTLP dei processi Python locali. I processi nei container usano la porta interna `4318`.
 
 ### Scenario HTTP di upstream
 
@@ -198,6 +209,8 @@ Le prove HTTP coprono contratto, guasti iniziali, riuso e chiusura del client. I
 
 Le prove della cache verificano hit, miss e valori invalidi, timeout e guasti dei comandi, mancata scrittura in caso di errore upstream e cancellazione senza settlement. Controllano anche il contesto dello span nei log dei guasti e la chiusura del client Redis dopo il drenaggio.
 
+Le prove del logging verificano campi e contesto dei record OTLP con un exporter di test, attribuzione degli eventi a due servizi nello stesso processo, una sola riga JSON per evento e ripristino degli handler stdout. Un sottoprocesso verifica il budget di arresto con export dei log bloccato.
+
 Il [test del pacchetto](../tests/test_package.py) verifica che `observability_lab` sia importabile e che siano presenti i metadati della distribuzione installata. La struttura `src/` e la modalità `importlib` di pytest richiedono l'installazione del pacchetto senza aggiungere `src/` a `PYTHONPATH`. La build produce wheel e archivio sorgente in `dist/`. Ambienti, cache e artefatti generati sono esclusi da Git tramite [.gitignore](../.gitignore); il lockfile va versionato.
 
 ### CI su GitHub
@@ -213,7 +226,7 @@ Entrambi installano `uv 0.13.7`, Python dalla `.python-version` e le dipendenze 
 
 Il broker e Redis riusano immagini e healthcheck di [compose.yaml](../compose.yaml). In caso di errore il job mostra i log di entrambe le dipendenze. Al termine rimuove container, rete e volume del runner temporaneo. In locale conservare il volume RabbitMQ come descritto nelle [procedure di arresto](#arresto-e-modifiche-al-codice).
 
-La build verifica il pacchetto Python. La build Docker e gli script `verify_step1.py`–`verify_step6.py` fanno parte del collaudo locale completo. I test batch e tracing in CI esportano in memoria. Per ogni esecuzione, verificare entrambi i job nella scheda Actions. [Collaudo locale](#collaudo-dei-servizi-in-container) · [Prima conferma su GitHub](stato.md#8-novembre-2026--conferma-della-ci-su-github)
+La build verifica il pacchetto Python. La build Docker e gli script `verify_step1.py`–`verify_step7.py` fanno parte del collaudo locale completo. In CI i test di telemetria usano exporter di test e funzionano senza lo stack di osservabilità. Per ogni esecuzione, verificare entrambi i job nella scheda Actions. [Collaudo locale](#collaudo-dei-servizi-in-container) · [Prima conferma su GitHub](stato.md#8-novembre-2026--conferma-della-ci-su-github)
 
 ### Integrazione con RabbitMQ e Redis
 
@@ -240,9 +253,10 @@ uv run --locked python -u scripts/verify_step3.py
 uv run --locked python -u scripts/verify_step4.py
 uv run --locked python -u scripts/verify_step5.py
 uv run --locked python -u scripts/verify_step6.py
+uv run --locked python -u scripts/verify_step7.py
 ```
 
-Gli script leggono da ambiente e `.env` le porte HTTP e le credenziali della console. Tutti usano API e console RabbitMQ e cercano la coda `lab.checks.worker` nel virtual host `/`. Quando serve la DLQ, cercano `lab.checks.worker.dlq`. I passi 2–6 consultano anche Jaeger e il passo 5 interroga Redis nel container. I passi 1, 2 e 5 richiedono lo scenario di successo. Per uno stack dedicato, impostare `COMPOSE_PROJECT_NAME` e le porte pubblicate nella stessa shell da cui si avviano servizi e script. [Topologia predefinita](../docs/messaggistica.md#topologia-e-contenuto-amqp)
+Gli script leggono da ambiente e `.env` le porte HTTP e le credenziali della console. Tutti chiamano l'API del laboratorio e quella di gestione di RabbitMQ e cercano la coda `lab.checks.worker` nel virtual host `/`. Quando serve la DLQ, cercano `lab.checks.worker.dlq`. I passi 2–7 consultano Jaeger. Il passo 5 interroga Redis e il passo 7 interroga Elasticsearch e Grafana. I passi 1, 2 e 5 richiedono lo scenario di successo. [Topologia predefinita](../docs/messaggistica.md#topologia-e-contenuto-amqp) · [Avvio di uno stack dedicato](#avvio-di-uno-stack-dedicato)
 
 I passi 2–4 ricreano il worker con TTL a zero per isolare HTTP e ripristinano il valore risolto da Compose al termine, anche se un'asserzione fallisce. Eseguire gli script in sequenza e senza altre richieste in corso.
 
@@ -262,6 +276,43 @@ Anche [verify_step2.py](../scripts/verify_step2.py) **interrompe temporaneamente
 
 Eseguire [verify_step6.py](../scripts/verify_step6.py) su uno stack dedicato già avviato, con coda di lavoro vuota, un consumer, timeout HTTP di 2 s e Redis pronto. Lo script ricrea upstream e worker per verificare retry con recupero, `503` e timeout persistenti, arresto durante l'attesa con riconsegna e cache per tentativo. Verifica trace e log, aggiunge due messaggi alla DLQ e ripristina i valori Compose iniziali.
 
+Eseguire [verify_step7.py](../scripts/verify_step7.py) su uno stack dedicato già avviato, con coda di lavoro vuota, un consumer e timeout HTTP predefinito. Lo script disattiva la cache, imposta tre tentativi e usa upstream con 100 ms di ritardo. Ricrea upstream, worker, Elasticsearch e Jaeger e ferma temporaneamente il Collector. Conserva i volumi, aggiunge un messaggio in DLQ e ripristina la configurazione di upstream e worker. Interroga il datasource di Grafana e verifica il livello della riga, il conteggio per livello e l'indirizzo del data link. Stampa la query per ripetere la prova in Explore. [Verifica in Explore](../docs/esperimenti.md#aprire-una-trace-da-un-log-in-grafana)
+
+#### Avvio di uno stack dedicato
+
+Aprire una nuova sessione PowerShell nella radice del repository. Scegliere un nome di progetto distinto e porte libere sul computer. Per esempio, questi valori permettono di eseguire il passo 7 accanto a uno stack sulle porte predefinite.
+
+```powershell
+$env:COMPOSE_PROJECT_NAME = 'observability-lab-collaudo'
+$env:LAB_API_PORT = '28000'
+$env:LAB_UPSTREAM_PORT = '28001'
+$env:LAB_AMQP_PORT = '25672'
+$env:LAB_MANAGEMENT_PORT = '25673'
+$env:LAB_REDIS_PORT = '26379'
+$env:LAB_OTLP_HTTP_PORT = '24318'
+$env:LAB_JAEGER_PORT = '26686'
+$env:LAB_ELASTICSEARCH_PORT = '29200'
+$env:LAB_GRAFANA_PORT = '23000'
+$env:LAB_UPSTREAM_TIMEOUT = '2'
+docker compose up --build -d
+uv run --locked python -u scripts/verify_step7.py
+```
+
+Tenere la stessa sessione per i comandi Compose e gli script di collaudo. Grafana e Jaeger rispondono sulle porte 23000 e 26686 dell'esempio. Per eseguire anche i test `integration` sullo stack dedicato, adeguare le porte di `LAB_AMQP_URL` e `LAB_REDIS_URL` del processo locale. La porta di gestione è già impostata da `LAB_MANAGEMENT_PORT`. Se si usa `LAB_BROKER_MANAGEMENT_URL`, adeguare anche quell'URL. Al termine, `docker compose stop` nella stessa sessione ferma lo stack dedicato e conserva i dati del collaudo.
+
+#### Ricreare Elasticsearch e Jaeger
+
+Per verificare manualmente la persistenza, usare la sessione dello stack dedicato e lo stesso nome di progetto che ha prodotto i dati. Conservare una query Grafana e l'URL della sua trace. Confrontare gli ID dei container prima e dopo la ricreazione.
+
+```sh
+docker compose ps --quiet elasticsearch jaeger
+docker compose up -d --no-deps --force-recreate --wait elasticsearch
+docker compose up -d --no-deps --force-recreate --wait jaeger
+docker compose ps --quiet elasticsearch jaeger
+```
+
+Elasticsearch rimonta il volume `elasticsearch-data` del progetto. Quando Grafana raggiunge di nuovo il datasource e Jaeger risponde, ripetere la query e riaprire la trace. [Osservazioni da confrontare](../docs/esperimenti.md#ritrovare-log-e-trace-dopo-la-ricreazione-dei-container)
+
 ## Arresto e modifiche al codice
 
 ```sh
@@ -269,13 +320,15 @@ docker compose stop
 docker compose start
 ```
 
-`stop` e `start` conservano i container. `docker compose down` rimuove container e rete conservando il volume; un successivo `up` ricrea i container con i dati precedenti. **`docker compose down -v` elimina anche il volume e azzera code, messaggi e utenti del laboratorio.**
+`stop` e `start` conservano i container. `docker compose down` rimuove container e rete conservando i volumi. Un successivo `up` ricrea i container con i dati precedenti. **`docker compose down -v` elimina anche i volumi, incluse code, messaggi, utenti RabbitMQ, log e trace indicizzati.**
 
 Il codice è copiato nell'immagine e installato senza modalità editable. Non sono attivi hot reload o mount della `.venv` locale. Dopo una modifica:
 
 ```sh
 docker compose up --build -d
 ```
+
+Dopo una modifica al provisioning del datasource, `docker compose restart grafana` rilegge i file montati.
 
 Per applicare correzioni automatiche del lint e formattare il codice:
 
@@ -313,4 +366,5 @@ Le convenzioni per docstring e commenti e le regole di manutenzione dei document
 | `503` con `confirmation_timeout` | Verificare lo `status` dell'elemento. Con `failed` il canale era ancora indisponibile. Con `unknown` il broker potrebbe aver ricevuto il messaggio: cercare il `message_id` nei log del worker |
 | Trace assenti | Log del Collector, endpoint completo `/v1/traces`, attesa dei batch e stato di Jaeger |
 | Trace API e worker separate | Header `traceparent` e iniezione mentre è corrente il producer |
-| Trace scomparse dopo restart di Jaeger | Lo storage è in memoria; inviare una nuova richiesta |
+| Log assenti in Grafana | Controllare intervallo temporale, endpoint `/v1/logs`, log del Collector e salute di Elasticsearch |
+| Trace assenti dopo un riavvio | Controllare lo stato di Elasticsearch e che Compose abbia rimontato `elasticsearch-data` dello stesso progetto |

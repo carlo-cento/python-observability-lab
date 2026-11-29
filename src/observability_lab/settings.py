@@ -11,7 +11,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    """Raccoglie parametri AMQP, Redis, HTTP ed esportazione delle trace.
+    """Raccoglie parametri AMQP, Redis, HTTP ed esportazione OTLP.
 
     Le variabili ``LAB_`` sovrascrivono il file ``.env`` e i default.
     Le altre voci del file ``.env`` sono ignorate.
@@ -32,6 +32,7 @@ class Settings(BaseSettings):
         worker_max_attempts: Numero massimo di tentativi per una consegna.
         worker_retry_delay_seconds: Attesa base, moltiplicata per il tentativo fallito.
         otlp_traces_endpoint: URL HTTP completo del ricevitore OTLP delle trace.
+        otlp_logs_endpoint: URL HTTP completo per i log. Assente per il solo stdout.
         upstream_base_url: Indirizzo HTTP del servizio di consultazione.
         upstream_timeout: Timeout delle singole fasi HTTP, in secondi.
         upstream_delay_ms: Attesa simulata prima della risposta, in millisecondi.
@@ -61,6 +62,7 @@ class Settings(BaseSettings):
     worker_max_attempts: int = Field(default=3, ge=1)
     worker_retry_delay_seconds: float = Field(default=0.25, gt=0, allow_inf_nan=False)
     otlp_traces_endpoint: HttpUrl = HttpUrl("http://127.0.0.1:4318/v1/traces")
+    otlp_logs_endpoint: HttpUrl | None = None
     upstream_base_url: HttpUrl = HttpUrl("http://127.0.0.1:8001")
     upstream_timeout: float = Field(default=2, gt=0, allow_inf_nan=False)
     upstream_delay_ms: int = Field(default=500, ge=0)

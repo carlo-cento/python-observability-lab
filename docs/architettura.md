@@ -4,7 +4,7 @@
 
 ## Servizi e flusso di un batch
 
-API FastAPI, RabbitMQ, worker asincrono, Redis, upstream HTTP, OpenTelemetry Collector e Jaeger restano avviati. `rabbitmq-init` termina dopo aver preparato la coda dei rifiuti terminali. [Configurazione Compose](../compose.yaml)
+API FastAPI, RabbitMQ, worker asincrono, Redis, upstream HTTP, OpenTelemetry Collector, Elasticsearch, Jaeger e Grafana restano avviati. `rabbitmq-init` prepara le code e verifica la policy per i rifiuti terminali. `elasticsearch-init` prepara il mapping dell'indice dei log prima dell'avvio di Collector e Grafana. Entrambi terminano dopo l'inizializzazione. [Configurazione Compose](../compose.yaml)
 
 ```mermaid
 flowchart TB
@@ -25,8 +25,13 @@ flowchart TB
     api --> collector["OpenTelemetry Collector"]
     worker --> collector
     upstream --> collector
-    collector --> jaeger["Jaeger<br/>trace in memoria"]
+    collector -->|"trace"| jaeger["Jaeger"]
+    collector -->|"log"| elasticsearch[("Elasticsearch")]
+    jaeger -->|"trace"| elasticsearch
+    grafana["Grafana Explore"] -->|"ricerca log"| elasticsearch
+    grafana -->|"apri per trace ID"| jaeger
     rabbitmq --> volume[("volume nominato<br/>rabbitmq-data")]
+    elasticsearch --> telemetry_data[("volume nominato<br/>elasticsearch-data")]
 ```
 
 L'API accetta da 1 a 20 codici per richiesta e pubblica un messaggio per ogni occorrenza. Tutti condividono il request ID e hanno message ID distinti; ordine e duplicati sono preservati. Il worker limita separatamente consegne senza settlement e handler attivi. Prima dell'ack, usa un risultato valido dalla cache oppure consulta upstream. Il risultato è visibile nei log e nelle trace.
@@ -39,9 +44,9 @@ API, worker, upstream e `rabbitmq-init` usano la stessa immagine Python, con com
 
 API e worker aprono ciascuno una connessione al broker e riusano canale e topologia fino allo shutdown. Nell'API queste risorse vivono nel lifespan di FastAPI; nel worker sono gestite da `run_worker`.
 
-Il worker condivide un `httpx.AsyncClient` e, quando la cache è attiva, un client `redis.asyncio` con il suo pool. Apre le connessioni Redis al primo comando e consulta upstream se la cache è indisponibile. Compose permette di avviare [il flusso applicativo senza Redis](../dev/sviluppo.md#avvio-dei-servizi). Dopo il drenaggio il worker chiude broker, Redis, HTTP ed esportazione delle trace, in quest'ordine.
+Il worker condivide un `httpx.AsyncClient` e, quando la cache è attiva, un client `redis.asyncio` con il suo pool. Apre le connessioni Redis al primo comando e consulta upstream se la cache è indisponibile. Dopo il drenaggio il worker chiude broker, Redis, HTTP, export delle trace ed export dei log, in quest'ordine. [Avvio mirato dei servizi](../dev/sviluppo.md#avvio-dei-servizi)
 
-Lo stesso ciclo di vita avvia l'exporter OTLP e il thread di `BatchSpanProcessor`, poi drena le trace dopo la chiusura delle risorse AMQP. Il provider può essere costruito senza aprire connessioni o avviare thread: importare il modulo dell'API rimane un'operazione inerte. I test iniettano provider distinti senza sostituire quello globale.
+Lo stesso ciclo di vita avvia gli exporter OTLP e i thread dei batch processor. L'importazione dei moduli e la costruzione delle app restano inerti. I test delle trace iniettano provider distinti senza sostituire quello globale.
 
 Compose avvia `rabbitmq-init` dopo il controllo di salute di RabbitMQ. L'inizializzatore configura e verifica la DLQ tramite l'API di gestione. API e worker attendono che abbia terminato con successo. Il worker attende anche upstream, il cui `/health` risponde subito. Dopo il primo collegamento AMQP riuscito, `aio-pika.connect_robust` ripristina connessioni e risorse negli stessi processi API e worker.
 
@@ -74,9 +79,15 @@ I nomi e gli attributi AMQP sono quelli emessi dall'instrumentazione fissata, in
 
 L'instrumentazione ufficiale HTTPX crea lo span client e propaga il contesto W3C. FastAPI upstream estrae il parent remoto. Il risultato compare in `lab.upstream.result=ok` sull'handler e sul server per le consultazioni HTTP e in `lab.cache.result=ok` sull'handler per gli hit. La [guida HTTP](messaggistica.md#consultazione-http-e-risultato) descrive contratto e fallimenti.
 
-Ogni servizio registra tutte le trace. L'exporter usa HTTP/protobuf verso il Collector, che invia batch OTLP HTTP a Jaeger. L'export avviene in background, con timeout HTTP di due secondi. Lo shutdown usa un thread daemon dedicato e attende al massimo cinque secondi fuori dall'event loop; allo scadere registra `tracing_shutdown_timeout` e permette al processo di uscire anche se l'SDK è ancora bloccato, perdendo le trace residue. La coda SDK è limitata a 256 span: con Collector indisponibile il lavoro applicativo continua, ma le trace possono andare perse. Anche il Collector conserva soltanto buffer in memoria.
+## Esportazione e consultazione della telemetria
 
-Jaeger usa storage in memoria: riavviarlo elimina le trace. Log e trace restano segnali distinti; i log JSON includono gli identificativi dello span corrente ma rimangono su stdout. La lettura dei tempi e il controllo negativo sono negli [esperimenti](esperimenti.md#leggere-la-trace-unica).
+Ogni servizio applicativo registra tutte le trace e scrive in JSON su stdout. In Compose l'handler stdout inoltra gli eventi emessi con `log_event` all'handler OTLP del servizio corrente. Le righe delle librerie intercettate dal logging restano consultabili su stdout. Il Collector riceve i due segnali in HTTP/protobuf. Esporta i log in Elasticsearch e invia le trace a Jaeger, che le salva nello stesso Elasticsearch.
+
+Quando più servizi condividono un processo, usano lo stesso handler stdout. Un contesto distinto per ogni istanza associa i record al servizio che sta lavorando e al suo exporter OTLP. Il middleware ASGI imposta il contesto a ogni chiamata, perché il server può eseguire il lifespan e le richieste in task separati.
+
+Ogni segnale ha una coda SDK da 256 elementi, un export in background con timeout HTTP di due secondi e fino a cinque secondi di drenaggio fuori dall'event loop. Il lavoro applicativo prosegue con Collector indisponibile. Le code in memoria possono perdere telemetria durante un guasto. I dati già indicizzati sopravvivono alla ricreazione dei container con lo stesso volume Elasticsearch.
+
+Grafana Explore interroga l'indice `lab-application-logs` e mostra il volume dei log per livello usando `SeverityText`. Dal dettaglio di una riga, il link **Apri in Jaeger** usa `TraceId` per aprire la trace. Lo `SpanId` di `processing_failed` individua il consumer che ha registrato il fallimento. [Esperimento di correlazione](esperimenti.md#aprire-una-trace-da-un-log-in-grafana)
 
 ## Dove leggere le funzioni implementate
 
@@ -84,14 +95,15 @@ Jaeger usa storage in memoria: riavviarlo elimina le trace. Log e trace restano 
 |---|---|
 | [contracts.py](../src/observability_lab/contracts.py) | `ChecksRequested` valida il batch HTTP; `CheckRequested` il messaggio singolo; `CheckPublication`, `ChecksAccepted` e `ChecksFailed` espongono gli esiti; `CheckResult` valida upstream |
 | [settings.py](../src/observability_lab/settings.py) | `Settings` legge la configurazione e valida nomi, timeout, prefetch e concorrenza |
-| [api.py](../src/observability_lab/api.py) | `create_app` costruisce FastAPI e configura l'instrumentazione HTTP; il lifespan gestisce broker ed export delle trace; `request_check` pubblica e traduce gli esiti in risposte HTTP |
+| [api.py](../src/observability_lab/api.py) | `create_app` costruisce FastAPI e configura l'instrumentazione HTTP. Il lifespan gestisce broker ed export OTLP. `request_check` pubblica e traduce gli esiti in risposte HTTP |
 | [messaging.py](../src/observability_lab/messaging.py) | `build_message` serializza contratto e metadati; `declare_topology` prepara exchange, coda e binding; `open_broker` gestisce le risorse; `Broker.publish` attende conferma e instradamento |
 | [worker.py](../src/observability_lab/worker.py) | `delivery_timing` stima la latenza di consegna. `Worker.start` configura QoS e consumer. `handle_message` arricchisce lo span consumer. `_run_attempts` gestisce slot, validazione e tentativi. `process_check` consulta cache e upstream. `_process_delivery` osserva l'esito e invia ack o reject. `stop` drena i callback e `run_worker` gestisce risorse e segnali |
-| [logging.py](../src/observability_lab/logging.py) | `configure_logging` configura stdout; `EventFormatter` produce JSON; `log_event` aggiunge esito e campi applicativi |
+| [logging.py](../src/observability_lab/logging.py) | `export_logs` gestisce stdout, export OTLP facoltativo e drenaggio. `EventFormatter` produce JSON. `ServiceLogging` e `ServiceLoggingMiddleware` associano i record al servizio corrente. `log_event` aggiunge esito e campi applicativi |
 | [http_client.py](../src/observability_lab/http_client.py) | `open_http_client` gestisce client condiviso, timeout e trasporto HTTP instrumentato |
 | [cache.py](../src/observability_lab/cache.py) | `open_result_cache` gestisce il pool Redis; `ResultCache` valida le letture, scrive con TTL e traccia i comandi |
 | [upstream.py](../src/observability_lab/upstream.py) | `create_app` costruisce il simulatore; `lookup` attende e risponde secondo configurazione; `health` verifica il server senza simulare guasti |
 | [tracing.py](../src/observability_lab/tracing.py) | `instrument_amqp` gestisce wrapper e propagatore tollerante; `create_provider` prepara identità e campionamento; `export_traces` gestisce export e shutdown; `record_failure` registra errori intercettati |
+| [telemetry.py](../src/observability_lab/telemetry.py) | `wait_for_shutdown` attende per un tempo limitato la chiusura dei provider fuori dall'event loop |
 | [verify_step1.py](../scripts/verify_step1.py) | Collauda i servizi in container, inclusi persistenza, riconnessione e shutdown |
 | [verify_step2.py](../scripts/verify_step2.py) | Verifica trace e parent tramite API Jaeger v3, correlazione dei log, backlog e guasto del Collector |
 | [verify_step3.py](../scripts/verify_step3.py) | Verifica successo, 503 e timeout con un tentativo, reject e arrivo in DLQ |
@@ -99,6 +111,7 @@ Jaeger usa storage in memoria: riavviarlo elimina le trace. Log e trace restano 
 | [verify_step5.py](../scripts/verify_step5.py) | Verifica hit, miss, scadenza, fallback e ripresa della cache dopo il riavvio di Redis |
 | [broker_setup.py](../src/observability_lab/broker_setup.py) | Configura la DLQ e verifica l'instradamento della policy effettiva sulla coda di lavoro |
 | [verify_step6.py](../scripts/verify_step6.py) | Verifica recupero, esaurimento, riconsegna dopo interruzione e cache per tentativo |
+| [verify_step7.py](../scripts/verify_step7.py) | Verifica campi indicizzati, query e volume dei log in Grafana, link a Jaeger, persistenza e ripresa dell'export dopo un guasto del Collector |
 
 Per leggere il codice, seguire contratti → API → messaggistica → worker, quindi i [test](../tests/). Questi ultimi mostrano anche i percorsi di errore e i limiti delle garanzie.
 

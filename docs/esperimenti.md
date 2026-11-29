@@ -2,7 +2,7 @@
 
 [Indice della guida](README.md) · [Architettura](architettura.md) · [Messaggistica](messaggistica.md) · [Glossario](glossario.md)
 
-Queste prove aiutano a osservare il comportamento dei passi 1–6. Eseguire i comandi dalla radice del repository dopo l'avvio dei servizi. Usare un laboratorio senza altre richieste in corso e partire dalla coda vuota per le prove di persistenza. Per gli esperimenti generali usare lo scenario HTTP di successo predefinito. [Avvio dei servizi](../dev/sviluppo.md#avvio-dei-servizi)
+Queste prove aiutano a osservare il comportamento dei passi 1–7. Eseguire i comandi dalla radice del repository dopo l'avvio dei servizi. Usare un laboratorio senza altre richieste in corso e partire dalla coda vuota per le prove di persistenza. Per gli esperimenti generali usare lo scenario HTTP di successo predefinito. [Avvio dei servizi](../dev/sviluppo.md#avvio-dei-servizi)
 
 La console RabbitMQ è disponibile con i valori predefiniti su [localhost:15672](http://localhost:15672), con credenziali locali `lab` / `lab`. Gli indirizzi e le credenziali negli esempi di questa pagina usano i default: se sono stati modificati, adeguarli secondo la [configurazione](../dev/sviluppo.md#configurazione). Osservare la coda `lab.checks.worker` senza usare la funzione di consumo della console.
 
@@ -156,19 +156,25 @@ I default sono **prefetch 4 e concorrenza 2**. Con un solo messaggio `lab.worker
 
 ## Spegnere il Collector
 
-Con servizi pronti, fermare soltanto la raccolta:
+Con i servizi pronti su uno [stack dedicato](../dev/sviluppo.md#avvio-di-uno-stack-dedicato), fermare soltanto il Collector.
 
 ```sh
 docker compose stop otel-collector
 ```
 
-Inviare una richiesta e seguirla fino a `message_acked`: deve continuare a funzionare. Nei log possono comparire errori di esportazione; i buffer sono limitati e la conservazione delle trace non è garantita durante il guasto. Ripristinare il Collector e generare una nuova richiesta:
+Inviare un codice nuovo e cercare il suo `message_acked` in `docker compose logs worker` mentre il Collector è ancora fermo. Annotare il `trace_id` del log e cercarlo in Explore e Jaeger. Il `202` e l'ack mostrano che la pubblicazione e l'elaborazione sono riuscite durante il guasto.
 
 ```sh
 docker compose start otel-collector
 ```
 
-La nuova trace deve comparire in Jaeger. La sua persistenza rimane in memoria: riavviare Jaeger elimina le trace precedenti.
+Attendere che il Collector sia pronto e inviare un secondo codice nuovo. Verificare la nuova trace in Jaeger e il nuovo ack in Explore. Cercare di nuovo anche il primo `TraceId`. Alcuni batch possono arrivare dopo il riavvio e altri possono andare persi. Confrontare i servizi presenti nei due risultati con i log su Docker. [Esiti della prova](../dev/stato.md#29-novembre-2026--esperimenti-didattici-del-passo-7)
+
+## Fermare solo Jaeger
+
+Sullo stack dedicato, lasciare Collector ed Elasticsearch attivi, impostare upstream a `200` e fermare Jaeger con `docker compose stop jaeger`. Inviare un codice nuovo e annotare il `trace_id` dell'ack in `docker compose logs worker`. Cercare `TraceId.keyword:"<trace_id>"` in Grafana Explore. I log restano consultabili mentre il link alla trace è irraggiungibile.
+
+Riavviare Jaeger con `docker compose start jaeger`. Cercare nei log del Collector i tentativi di riesportazione verso Jaeger e riaprire lo stesso link. Se il Collector ha ancora il batch, la trace diventa consultabile e lo `SpanId` dell'ack permette di individuare il consumer. [Esito della prova](../dev/stato.md#29-novembre-2026--fermo-del-solo-jaeger)
 
 ## Distinguere lavoro e attesa HTTP
 
@@ -214,13 +220,17 @@ Impostare [TTL a zero](../dev/sviluppo.md#scenario-redis) e `LAB_UPSTREAM_FAIL_F
 
 In entrambi i casi l'API risponde `202`, perché la pubblicazione riesce. Con il budget predefinito, seguire tre `process_check` sotto lo stesso consumer e due `retry_scheduled`. Con `503`, il log riporta `HTTPStatusError` e lo stato HTTP. Con il ritardo superiore al timeout compare `ReadTimeout`. Upstream può completare in seguito con `200`. Attendere l'export dei suoi span prima di confrontare le durate.
 
-Alla fine cercare `processing_failed` e `message_rejected` dello stesso messaggio. Nella console RabbitMQ aprire `lab.checks.worker.dlq` e ispezionarlo con l'opzione di requeue, che conserva il messaggio in coda. Confrontare `message_id`, `correlation_id` e `x-death` con i log e la coda di origine. Ripristinare lo scenario HTTP e il TTL iniziali, poi ricreare upstream e worker.
+In Explore, partire da `processing_failed` e filtrare per il suo `TraceId`. Nel caso del timeout, confrontare `ReadTimeout` e `message_rejected` del worker con i `lookup_completed` a `200` di upstream. Usare i timestamp per vedere quali consultazioni sono finite dopo il rifiuto. [Esito della prova del timeout](../dev/stato.md#29-novembre-2026--timeout-http-con-log-centralizzati)
+
+Nella console RabbitMQ aprire `lab.checks.worker.dlq` e ispezionare i messaggi con l'opzione di requeue, che li conserva in coda. Confrontare `message_id`, `correlation_id` e `x-death` con i log e la coda di origine. Ripristinare lo scenario HTTP e il TTL iniziali, poi ricreare upstream e worker.
 
 Per riprodurre il passo 3 sul checkout attuale, eseguire `uv run --locked python -u scripts/verify_step3.py`. Lo script imposta un solo tentativo per consegna e TTL a zero, verifica successo, `503` e timeout e ripristina la configurazione iniziale di worker e upstream. [Prerequisiti del collaudo](../dev/sviluppo.md#collaudo-dei-servizi-in-container)
 
 ## Osservare recupero e riconsegna
 
 Con il TTL a zero, impostare `LAB_UPSTREAM_STATUS_CODE=200` e `LAB_UPSTREAM_FAIL_FIRST_REQUESTS=1`, poi ricreare upstream e inviare un solo codice. La prima chiamata riceve `503`, il suo `process_check` termina in errore e il secondo tentativo porta all'ack nella stessa consegna. In Jaeger, i due tentativi sono figli dello stesso consumer. Con TTL di 30 s e un codice nuovo, il primo tentativo fa `GET` Redis e HTTP. Il secondo aggiunge il `SET` dopo il successo. Una richiesta successiva con lo stesso codice osserva un hit.
+
+In Explore, cercare `TraceId.keyword:"<trace_id>"` per vedere il `lookup_completed` con `503`, `retry_scheduled`, il secondo `lookup_completed` con `200` e `message_acked`. I warning descrivono il primo tentativo. L'ack mostra l'esito della consegna. Confrontarlo con il [rifiuto dopo tre tentativi](#aprire-una-trace-da-un-log-in-grafana).
 
 Per vedere una riconsegna, ricreare upstream nello scenario con il primo `503`. Impostare `LAB_WORKER_RETRY_DELAY_SECONDS=20`, `LAB_SHUTDOWN_TIMEOUT=0.25` e TTL a zero, poi ricreare il worker. Inviare un codice, attendere `retry_scheduled` e fermare subito il worker con `docker compose stop worker`. La consegna torna pronta in RabbitMQ. Al `docker compose start worker`, cercare lo stesso `message_id` con `redelivered=true`, un nuovo consumer nella stessa trace e `lab.attempt=1` sullo span che porta all'ack. Ripristinare le variabili iniziali e ricreare upstream e worker. [Configurazione locale](../dev/sviluppo.md#configurazione)
 
@@ -248,8 +258,53 @@ Il [collaudo del passo 5](../dev/sviluppo.md#collaudo-dei-servizi-in-container) 
 
 Le misure degli esperimenti del 25 novembre 2026, inclusi quelli su cache mista, voci invalide e riconsegna, provengono da uno stack dedicato al commit del passo 5. [Registro degli esperimenti Redis](../dev/stato.md#25-novembre-2026--scadenza-della-cache-sul-passo-5)
 
+## Confrontare i log di Docker e Grafana
+
+Con upstream a `200`, [inviare una richiesta](#seguire-una-richiesta) con un codice nuovo. In [Grafana Explore](http://localhost:3000/explore), scegliere `Log del laboratorio` e il tipo di query **Logs**. Ogni stack dedicato usa il proprio Elasticsearch. Aprire Grafana sulla porta dello stack che ha ricevuto la richiesta e scegliere un intervallo che includa l'invio. [Porte di uno stack dedicato](../dev/sviluppo.md#avvio-di-uno-stack-dedicato)
+
+1. Cercare `message_id.keyword:"<message_id>"`. Confrontare `message_published` e `message_acked` con le righe di `docker compose logs api worker`. I campi `trace_id` e `span_id` di stdout corrispondono a `TraceId` e `SpanId` in Explore.
+2. Cercare `TraceId.keyword:"<trace_id>"`. La ricerca comprende anche `lookup_completed` di upstream e gli eventi di cache correlati. Per confrontare tutte le righe, includere anche `upstream` nei log Docker e cercare per trace ID e codice.
+3. Espandere un log e usare **Apri in Jaeger** sotto `TraceId` per aprire l'intera trace. Usare `SpanId` per individuare la barra. `message_received`, `message_processed` e `message_acked` del singolo messaggio possono indicare tutti la stessa barra del consumer. Gli **Events** sono annotazioni dello span. Il worker registra `message_acked` sia come annotazione sia come log.
+
+Explore mostra gli eventi esportati tramite `log_event`. Docker mostra anche gli access log di Uvicorn e il log di HTTPX della chiamata a upstream. La riga di HTTPX può riportare gli ID di tracing su stdout. Per capire quali righe sono esportate, consultare il [percorso della telemetria](architettura.md#esportazione-e-consultazione-della-telemetria).
+
+## Filtrare per richiesta, messaggio e trace
+
+Con lo scenario di successo e Redis attivo, inviare `{"codes":["OBS-A","OBS-B","OBS-A"]}` usando codici assenti dalla cache. Annotare il `request_id` e i tre `message_id` restituiti con `202`. Eseguire ogni filtro separatamente in Explore.
+
+| Filtro | Cosa cercare |
+|---|---|
+| `request_id.keyword:"<request_id>"` | Eventi di pubblicazione, ricezione, elaborazione e ack dei tre messaggi del batch. |
+| `message_id.keyword:"<message_id>"` | Gli stessi passaggi per una sola posizione, anche se il codice compare più volte. |
+| `TraceId.keyword:"<trace_id>"` | Eventi di tutta la trace, compresi i log di cache del worker e quelli di upstream che riportano il contesto di tracing. |
+
+In Jaeger, seguire i tre rami che partono dallo span del `POST /checks`. Le due occorrenze di `OBS-A` hanno `message_id` distinti. Confrontare `lab.cache.lookup` nei due `process_check` per vedere se il secondo ha trovato il risultato già scritto in Redis. L'esito dipende dall'ordine di elaborazione. [Esiti della prova](../dev/stato.md#29-novembre-2026--esperimenti-didattici-del-passo-7)
+
+## Aprire una trace da un log in Grafana
+
+Eseguire il collaudo del passo 7 su uno stack dedicato. Lo script invia il codice `2026-01-02` con upstream impostato a `503` e cache disattivata, attende il rifiuto dopo tre tentativi e stampa la query e il link Jaeger. Per la sola prova di correlazione si può anche impostare lo [scenario HTTP](../dev/sviluppo.md#scenario-http-di-upstream) a `503` e inviare un codice nuovo con cache disattivata. [Avvio e collaudo](../dev/sviluppo.md#avvio-di-uno-stack-dedicato)
+
+1. Aprire [Grafana Explore](http://localhost:3000/explore), selezionare `Log del laboratorio` e scegliere il tipo di query **Logs**. Usare la porta Grafana dello stack e un intervallo che includa il collaudo.
+2. Eseguire la query stampata dallo script, nel formato `message_id.keyword:"<message_id>" AND Body.keyword:"processing_failed"`. Deve apparire una riga e il grafico **Logs volume** deve contare un evento al livello `warning`.
+3. Espandere la riga `processing_failed`. Nella sezione **Links**, sotto `TraceId`, selezionare **Apri in Jaeger**. Verificare che la pagina abbia lo stesso ID e che il campo `SpanId` del log corrisponda allo span consumer del worker. Sotto quel consumer compaiono tre `process_check` e l'evento `message_rejected` chiude la consegna.
+4. Tornare in Explore e cercare `TraceId.keyword:"<trace_id>"`. Nella stessa trace si trovano la pubblicazione dell'API, i log del worker e i tre `lookup_completed` di upstream con `http_status_code=503`. Il log terminale usa livello `WARNING` e campo `outcome=failure`.
+
+## Ritrovare log e trace dopo la ricreazione dei container
+
+Conservare la query per `processing_failed` e l'URL della relativa trace. [Ricreare Elasticsearch e Jaeger con lo stesso volume](../dev/sviluppo.md#ricreare-elasticsearch-e-jaeger). Ripetere la query con l'intervallo originale e riaprire l'URL Jaeger. Confrontare il timestamp del log, `TraceId`, `SpanId` e le barre della trace prima e dopo. La prova riutilizza la richiesta già elaborata.
+
+## Cercare codici con formati diversi
+
+Su uno [stack dedicato con un volume nuovo](../dev/sviluppo.md#avvio-di-uno-stack-dedicato), usare upstream a `200` e inviare prima `2026-01-02`. Attendere l'ack e il log in Explore, poi inviare `ABC123`. Cercare entrambi i codici nella stessa query.
+
+```text
+code.keyword:"2026-01-02" OR code.keyword:"ABC123"
+```
+
+Entrambi i codici devono essere ricercabili. Con il mapping dinamico, il primo valore potrebbe essere interpretato come una data e il successivo codice alfanumerico potrebbe causare il rifiuto del log. Il template del laboratorio dichiara `code` come testo e fornisce `code.keyword` per la ricerca esatta. **Logs volume** usa `SeverityText`, definito come `keyword` nell'indice nuovo, per contare i log per livello. [Mapping e indici esistenti](../dev/sviluppo.md#avvio-dei-servizi)
+
 ## Prove disponibili e passi successivi
 
 I test di integrazione coprono anche mancato instradamento, body invalido e riconsegna di un messaggio senza ack. Lo script sui container rende ripetibili le prove complete di flusso, persistenza, riconnessione e shutdown: comandi e condizioni d'uso sono in [sviluppo locale](../dev/sviluppo.md#test-e-collaudo).
 
-Gli script dei passi 2–6 coprono trace, HTTP, concorrenza, cache e gestione dei guasti. [Comandi e prerequisiti dei collaudi](../dev/sviluppo.md#collaudo-dei-servizi-in-container)
+Gli script dei passi 2–7 coprono trace, HTTP, concorrenza, cache, gestione dei guasti e correlazione con i log. [Comandi e prerequisiti dei collaudi](../dev/sviluppo.md#collaudo-dei-servizi-in-container)

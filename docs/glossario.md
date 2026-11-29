@@ -4,7 +4,7 @@
 
 Definizioni dei termini introdotti nella guida e nei documenti di sviluppo, raccolte per argomento. I nomi inglesi e gli identificativi del codice permettono di ritrovare una voce anche con la ricerca nella pagina.
 
-Il sistema attuale comprende i **passi 0–5**. Le voci indicate come **previste** spiegano concetti già citati nel [piano](../dev/progetto.md), ancora da implementare. Lo [stato dello sviluppo](../dev/stato.md) resta il riferimento per l'avanzamento.
+Il sistema attuale comprende i **passi 0–7**. Il [piano](../dev/progetto.md) descrive anche gli esercizi facoltativi e lo [stato dello sviluppo](../dev/stato.md) riporta l'avanzamento.
 
 ## Indice per argomento
 
@@ -296,7 +296,7 @@ Risorsa o fase che limita la velocità con cui il sistema smaltisce lavoro. Può
 
 ## Tracing e osservabilità
 
-Il passo 2 configura trace, SDK, Collector e Jaeger. La raccolta centralizzata dei log e gli altri strumenti indicati come previsti entreranno nei rispettivi passi del [piano](../dev/progetto.md).
+Il tracing distribuito è stato introdotto al passo 2. Dal passo 7 il Collector riceve anche i log applicativi e Grafana Explore li collega alle trace di Jaeger. [Percorso della telemetria](architettura.md#esportazione-e-consultazione-della-telemetria)
 
 ### Osservabilità e telemetria
 
@@ -336,27 +336,27 @@ OpenTelemetry fornisce API e componenti per produrre e trasportare telemetria. L
 
 ### Exporter e OTLP
 
-L'exporter invia la telemetria a una destinazione. OTLP, OpenTelemetry Protocol, trasporta le trace dai servizi al Collector e da questo a Jaeger. Il laboratorio usa protobuf su HTTP, con l'endpoint completo `/v1/traces` per l'exporter Python.
+L'exporter invia la telemetria a una destinazione. OTLP, OpenTelemetry Protocol, trasporta trace e log dai servizi al Collector. Il laboratorio usa protobuf su HTTP, con endpoint `/v1/traces` e `/v1/logs` per i due exporter Python.
 
-### BatchSpanProcessor e campionamento
+### Batch processor e campionamento
 
-Il batch processor raccoglie span terminati in una coda limitata e li esporta da un thread in background. Il campionamento decide quali trace registrare: il laboratorio registra tutte le trace per rendere ripetibili gli esercizi. Un buffer in memoria non garantisce la conservazione durante un guasto del Collector.
+`BatchSpanProcessor` accoda gli span terminati e `BatchLogRecordProcessor` accoda gli eventi OTLP. Entrambi esportano in background. Il campionamento decide quali trace registrare. Il laboratorio registra tutte le trace per rendere ripetibili gli esercizi. Durante un guasto del Collector i buffer in memoria possono perdere dati.
 
 ### OpenTelemetry Collector
 
-Processo che riceve, elabora e inoltra telemetria. Oggi riceve le trace OTLP HTTP di API, worker e upstream, le raggruppa in batch e le invia a Jaeger. Il trasporto centralizzato dei log arriverà al passo 7.
+Processo che riceve, elabora e inoltra telemetria. Riceve OTLP HTTP da API, worker e upstream e raggruppa gli eventi. Inoltra le trace a Jaeger e i log a Elasticsearch.
 
-### Jaeger e storage in memoria
+### Jaeger ed Elasticsearch
 
-Jaeger permette di raccogliere e consultare trace. Il laboratorio usa storage in memoria: le trace non sono conservate dopo il riavvio. Uno storage persistente è previsto più avanti.
+Jaeger raccoglie e mostra le trace. Elasticsearch rende ricercabili i log e fornisce a Jaeger lo storage delle trace. Il volume Docker conserva i dati indicizzati quando i container vengono ricreati.
 
-### Elasticsearch, Grafana e dashboard — previsti, passo 7
+### Grafana Explore e data link
 
-Elasticsearch conserverà e renderà ricercabili log e trace secondo il percorso del piano. Grafana fornirà la consultazione dei log e il collegamento tramite `trace_id` a Jaeger. Una dashboard è una vista organizzata di informazioni per osservare il sistema.
+Grafana Explore permette di formulare query e ispezionare i record. Un data link usa il valore di un campo nel record per costruire un indirizzo. Il link del laboratorio ricava dal campo `TraceId` l'indirizzo della trace in Jaeger.
 
-### structlog — previsto nel piano
+### structlog — esercizio facoltativo
 
-Libreria Python per costruire log strutturati. È citata nello stack previsto, ma oggi il laboratorio usa `logging` standard con un formatter JSON.
+Libreria Python per costruire log strutturati e associare campi di contesto a più eventi. Il laboratorio usa `logging` standard per il JSON su stdout e per l'invio di eventi via OTLP.
 
 ### Metriche e Prometheus — eventuali, dopo il percorso principale
 

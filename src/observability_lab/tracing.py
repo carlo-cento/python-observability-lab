@@ -4,12 +4,9 @@ La costruzione del provider è inerte. Exporter e thread del batch processor
 nascono nel ciclo di vita del servizio, mentre i test iniettano provider locali.
 """
 
-import asyncio
 import logging
 from collections.abc import AsyncGenerator, Iterator
-from concurrent.futures import Future
 from contextlib import asynccontextmanager, contextmanager
-from threading import Thread
 
 from opentelemetry import propagate
 from opentelemetry.context import Context
@@ -29,6 +26,7 @@ from opentelemetry.trace import Span, StatusCode
 
 from observability_lab.logging import log_event
 from observability_lab.settings import Settings
+from observability_lab.telemetry import wait_for_shutdown
 
 logger = logging.getLogger(__name__)
 
@@ -161,28 +159,8 @@ async def export_traces(
     try:
         yield
     finally:
-        shutdown_result: Future[None] = Future()
-
-        def shutdown_provider() -> None:
-            """Conserva l'esito dello shutdown eseguito nel thread daemon."""
-            try:
-                provider.shutdown()
-            except BaseException as exc:
-                shutdown_result.set_exception(exc)
-            else:
-                shutdown_result.set_result(None)
-
-        shutdown_thread = Thread(
-            target=shutdown_provider, name="tracing-shutdown", daemon=True
-        )
-        shutdown_thread.start()
-        # asyncio.run() attende l'executor alla fine: gli affidiamo solo un
-        # join limitato, mentre lo shutdown può proseguire nel thread daemon.
-        await asyncio.to_thread(shutdown_thread.join, 5)
-        if shutdown_thread.is_alive():
+        if not await wait_for_shutdown(provider.shutdown, name="tracing-shutdown"):
             log_event(logger, "tracing_shutdown_timeout", "failure")
-        else:
-            shutdown_result.result()
 
 
 def record_failure(span: Span, error: BaseException) -> None:

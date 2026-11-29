@@ -147,6 +147,8 @@ Un reject terminale viene instradato alla DLQ `lab.checks.worker.dlq`. Il broker
 
 ## Leggere i log
 
-Gli eventi applicativi sono JSON su stdout, con timestamp UTC, servizio, livello, evento ed esito. Richiesta, messaggio, codice e `redelivered` sono inclusi quando disponibili. `request_id` e `message_id` identificano richiesta e messaggio; `trace_id` e `span_id` identificano trace e operazione corrente. Gli ID del tracing sono esadecimali, rispettivamente di 32 e 16 caratteri; fuori da un contesto valido vengono omessi.
+Gli eventi applicativi sono JSON su stdout, con timestamp UTC, servizio, livello, evento ed esito. Richiesta, messaggio, codice e `redelivered` sono inclusi quando disponibili. `request_id` e `message_id` identificano richiesta e messaggio. `trace_id` e `span_id` identificano trace e operazione corrente. Gli ID del tracing sono esadecimali, rispettivamente di 32 e 16 caratteri, e compaiono quando è attivo un contesto valido.
+
+In Compose gli stessi eventi passano anche a Elasticsearch tramite OTLP e Collector. Nell'indice `lab-application-logs` il nome dell'evento è `Body`, il livello è `SeverityText`, il servizio è `Resource.service.name` e gli ID di tracing sono `TraceId` e `SpanId`. Gli eventi riusciti hanno livello `INFO` e i fallimenti `WARNING`. Gli attributi applicativi, come `http_status_code`, mantengono il valore e il tipo nel documento. Per seguire upstream, cercare lo stesso `TraceId` del worker. [Ricerca in Grafana](esperimenti.md#aprire-una-trace-da-un-log-in-grafana)
 
 I log dei processi possono essere intercalati: il consumo può essere già iniziato quando l'API registra `message_published`. Per una prova guidata, seguire il [primo esperimento](esperimenti.md#seguire-una-richiesta).

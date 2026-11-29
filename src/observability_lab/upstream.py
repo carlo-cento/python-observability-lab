@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Annotated
 
 from fastapi import FastAPI, Query
@@ -13,7 +13,12 @@ from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from opentelemetry.trace import TracerProvider
 
 from observability_lab.contracts import CheckRequested, CheckResult
-from observability_lab.logging import configure_logging, log_event
+from observability_lab.logging import (
+    ServiceLogging,
+    ServiceLoggingMiddleware,
+    export_logs,
+    log_event,
+)
 from observability_lab.settings import Settings
 from observability_lab.tracing import create_provider, export_traces
 
@@ -36,6 +41,7 @@ def create_app(
         App con consultazione simulata e healthcheck indipendente dallo scenario.
     """
     settings = settings or Settings()
+    service_logging = ServiceLogging("upstream")
     provider = tracer_provider or create_provider("upstream")
     remaining_failures = settings.upstream_fail_first_requests
 
@@ -49,14 +55,14 @@ def create_app(
         Yields:
             Il controllo al server HTTP fino allo shutdown.
         """
-        configure_logging("upstream")
-        if tracer_provider is None:
-            async with export_traces(provider, settings):
-                yield
-        else:
+        async with AsyncExitStack() as stack:
+            await stack.enter_async_context(export_logs(service_logging, settings))
+            if tracer_provider is None:
+                await stack.enter_async_context(export_traces(provider, settings))
             yield
 
     application = FastAPI(title="Observability Lab Upstream", lifespan=lifespan)
+    application.add_middleware(ServiceLoggingMiddleware, service=service_logging)
 
     @application.get("/health")
     async def health() -> dict[str, str]:

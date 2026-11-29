@@ -23,7 +23,7 @@ from pydantic import ValidationError
 from observability_lab.cache import ResultCache, open_result_cache
 from observability_lab.contracts import CheckRequested, CheckResult
 from observability_lab.http_client import open_http_client
-from observability_lab.logging import configure_logging, log_event
+from observability_lab.logging import ServiceLogging, export_logs, log_event
 from observability_lab.messaging import TRANSPORT_ERRORS, Broker, open_broker
 from observability_lab.settings import Settings
 from observability_lab.tracing import (
@@ -435,7 +435,6 @@ async def run_worker(
             se omesso, il worker configura e chiude l'export OTLP.
     """
     settings = settings or Settings()
-    configure_logging("worker")
     provider = tracer_provider or create_provider("worker")
     loop = asyncio.get_running_loop()
     signals = (signal.SIGINT, signal.SIGTERM) if stop_event is None else ()
@@ -444,6 +443,9 @@ async def run_worker(
         loop.add_signal_handler(signum, stop_event.set)
     try:
         async with AsyncExitStack() as stack:
+            await stack.enter_async_context(
+                export_logs(ServiceLogging("worker"), settings)
+            )
             if tracer_provider is None:
                 await stack.enter_async_context(export_traces(provider, settings))
             stack.enter_context(instrument_amqp(provider))

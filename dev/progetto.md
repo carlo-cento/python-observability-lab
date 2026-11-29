@@ -48,7 +48,7 @@ La consultazione per codice è una scelta pratica, non un vincolo di dominio: ch
 | Worker e integrazioni | `aio-pika`, `httpx.AsyncClient`, `redis.asyncio` |
 | Contratti e configurazione | Pydantic, `pydantic-settings` |
 | Messaggistica e cache | RabbitMQ, Redis |
-| Osservabilità | OpenTelemetry SDK e Collector, `structlog`, Jaeger, Elasticsearch, Grafana |
+| Osservabilità | OpenTelemetry SDK e Collector, `logging`, Jaeger, Elasticsearch, Grafana |
 | Sviluppo locale | `uv`, pytest, Docker Compose |
 
 Il worker è un processo asincrono; non ha bisogno di un server HTTP. `aio-pika` è scelto per usare `await` lungo il percorso di rete e mantenere leggibile l'esperimento sulla concorrenza. Pika offre anche un adapter `asyncio`: la scelta qui riguarda l'API più adatta all'esercizio, non una limitazione del protocollo o di Pika.
@@ -65,10 +65,10 @@ Ogni passo aggiunge un pezzo al sistema funzionante e si chiude con una prova co
 | **1 — Messaggio** | API, RabbitMQ e worker in Compose: un codice per richiesta, topic exchange e coda durable con binding esplicito, ack manuale. Messaggi persistenti, publisher confirms, pubblicazione `mandatory` con gestione dei messaggi restituiti, riconnessione e volume dati del broker. | Una richiesta produce un consumo. Un messaggio confermato e ancora in attesa sopravvive sia al riavvio del broker sia alla ricreazione del container con lo stesso volume. Il worker riprende dopo una disconnessione. |
 | **2 — Trace tra processi** | SDK OpenTelemetry, Collector e Jaeger con storage in memoria. La propagazione di `traceparent` negli header AMQP viene scritta a mano; l'instrumentazione automatica di `aio-pika` resta disattivata. Si registrano gli istanti di invio, ricezione e inizio elaborazione. | Richiesta HTTP, pubblicazione e consumo compaiono nella **stessa trace**. Togliendo l'header, la trace si spezza. Fermando il worker, pubblicando e poi riavviandolo, si osserva l'attesa accumulata prima della ricezione. |
 | **3 — Dipendenza HTTP** | Servizio `upstream` con latenza ed errori riproducibili. Il worker usa un client HTTP condiviso con timeout. | La trace mostra lavoro, attesa ed esito di una singola consultazione HTTP. |
-| **4 — Più lavori insieme** | L'API accetta più codici e pubblica un messaggio per ciascuno, con `message_id` distinto. Il worker limita i messaggi in volo. | Una richiesta genera rami fratelli nella trace; variando la concorrenza si vede se gli span si susseguono o si sovrappongono. Ogni ramo resta corretto anche dopo il passaggio all'instrumentazione automatica. |
+| **4 — Più lavori insieme** | L'API pubblica un messaggio per posizione nel batch, con `message_id` distinto. Il worker limita separatamente le consegne senza settlement e gli handler attivi. | Una richiesta genera rami fratelli nella trace. Variando prefetch e concorrenza si osservano le attese e la sovrapposizione degli handler. Ogni ramo resta corretto dopo il passaggio all'instrumentazione automatica. |
 | **5 — Cache** | Lettura Redis prima di `upstream`, scrittura delle sole risposte riuscite con TTL e span dedicati per i comandi tentati. | Ripetere un codice evita HTTP fino alla scadenza. Con Redis fermo, il worker prosegue via HTTP. |
 | **6 — Guasti e riconsegna** | Retry con limite e attesa, dead letter queue e osservazione dei messaggi riconsegnati. | Un errore transitorio viene riprovato; uno persistente termina nella DLQ senza creare un ciclo infinito. |
-| **7 — Log correlati** | Log strutturati inviati al Collector, Elasticsearch per log e storage delle trace, Grafana con il collegamento `trace_id` → Jaeger. | Si trova un log di errore in Grafana e da lì si apre la trace della stessa richiesta. |
+| **7 — Log correlati** | Eventi applicativi inviati via OTLP al Collector ed Elasticsearch per log e trace. Grafana Explore usa il campo indicizzato `TraceId` per aprire Jaeger. | Si trova un log di errore in Grafana e da lì si apre la trace della stessa richiesta. |
 | **8 — Riproducibilità** | Consolidamento della CI già attiva e delle istruzioni per gli esperimenti e l'avvio con Compose. | Un checkout pulito avvia il laboratorio e riproduce i casi documentati senza passaggi impliciti. |
 
 Lo [stato dello sviluppo](stato.md) riporta quali incrementi sono completati e gli esiti delle verifiche.
@@ -87,6 +87,8 @@ Il passo 6 riprova i guasti transitori nella stessa consegna e usa `reject(reque
 
 L'idempotenza basata su `message_id` è un esercizio facoltativo rinviato. Il lavoro consiste in una lettura, adatta a osservare la semantica *at-least-once* durante la riconsegna.
 
+Il passo 7 riusa gli eventi strutturati di `logging`. L'adozione di `structlog` resta un esercizio facoltativo sul riuso dei campi di contesto.
+
 ## Esperimenti da introdurre con i rispettivi passi
 
 Le prove sul sistema attuale sono nella [guida agli esperimenti](../docs/esperimenti.md). Aggiungere istruzioni eseguibili alla guida quando il relativo comportamento viene implementato:
@@ -96,4 +98,4 @@ Le prove sul sistema attuale sono nella [guida agli esperimenti](../docs/esperim
 - **Passo 4, disponibile nella guida:** con latenza HTTP fissata e backlog, variare prefetch e concorrenza; distinguere le due attese e confrontare la sovrapposizione degli span. La guida include la modifica temporanea per osservare una chiamata bloccante sull'event loop.
 - **Passo 5, disponibile nella guida:** ripetere un codice prima e dopo la scadenza, seguire gli span Redis e HTTP e verificare il recupero da un guasto Redis.
 - **Passo 6, disponibile nella guida** — Osservare recupero, esaurimento del budget, DLQ e riconsegna dopo l'interruzione del worker. Con cache attiva, seguire gli span Redis e HTTP sotto i singoli tentativi.
-- **Passo 7:** trovare un log di errore in Grafana e aprire la trace corrispondente.
+- **Passo 7, disponibile nella guida** — Trovare un log di errore in Grafana e aprire la trace corrispondente.
