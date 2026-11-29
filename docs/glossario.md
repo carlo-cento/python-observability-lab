@@ -354,10 +354,6 @@ Jaeger raccoglie e mostra le trace. Elasticsearch rende ricercabili i log e forn
 
 Grafana Explore permette di formulare query e ispezionare i record. Un data link usa il valore di un campo nel record per costruire un indirizzo. Il link del laboratorio ricava dal campo `TraceId` l'indirizzo della trace in Jaeger.
 
-### structlog — esercizio facoltativo
-
-Libreria Python per costruire log strutturati e associare campi di contesto a più eventi. Il laboratorio usa `logging` standard per il JSON su stdout e per l'invio di eventi via OTLP.
-
 ### Metriche e Prometheus — eventuali, dopo il percorso principale
 
 Le metriche sono misure numeriche osservate nel tempo, come conteggi e durate aggregate. Prometheus è uno strumento per raccoglierle e interrogarle. Il loro inserimento è facoltativo e successivo al percorso su log e trace.

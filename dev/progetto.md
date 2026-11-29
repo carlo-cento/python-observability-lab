@@ -17,7 +17,7 @@ Il progetto serve all'apprendimento e gira in locale. Alta disponibilità, autos
 
 ## Scenario previsto
 
-L'API accetta una richiesta di consultazione per uno o più codici e restituisce `202 Accepted` dopo aver ricevuto le conferme di pubblicazione per tutti i messaggi e verificato che siano stati instradati a una coda. La topologia del laboratorio prevede un binding esplicito verso la coda di lavoro. Un worker elabora un messaggio per codice: cerca il risultato in Redis e, in caso di cache miss, chiama un servizio HTTP `upstream` con latenza ed errori controllabili. L'esito è visibile nei log e nelle trace. Un endpoint per recuperare i risultati potrà essere aggiunto solo se utile agli esercizi.
+L'API accetta una richiesta di consultazione per uno o più codici e restituisce `202 Accepted` dopo aver ricevuto le conferme di pubblicazione per tutti i messaggi e verificato che siano stati instradati a una coda. La topologia del laboratorio prevede un binding esplicito verso la coda di lavoro. Un worker elabora un messaggio per codice: cerca il risultato in Redis e, in caso di cache miss, chiama un servizio HTTP `upstream` con latenza ed errori controllabili. L'esito è visibile nei log e nelle trace.
 
 Flusso applicativo previsto:
 
@@ -87,7 +87,7 @@ Il passo 6 riprova i guasti transitori nella stessa consegna e usa `reject(reque
 
 L'idempotenza basata su `message_id` è un esercizio facoltativo rinviato. Il lavoro consiste in una lettura, adatta a osservare la semantica *at-least-once* durante la riconsegna.
 
-Il passo 7 riusa gli eventi strutturati di `logging`. L'adozione di `structlog` resta un esercizio facoltativo sul riuso dei campi di contesto.
+Il passo 7 riusa gli eventi strutturati di `logging`.
 
 ## Esperimenti da introdurre con i rispettivi passi
 

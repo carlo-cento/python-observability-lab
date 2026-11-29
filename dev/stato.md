@@ -80,8 +80,12 @@ Il passo 8 consolida la CI e verifica la riproducibilità degli esperimenti da u
 | Quando | Decisione |
 |---|---|
 | Esercizio facoltativo | Idempotenza su `message_id`, rinviata a un incremento dedicato |
-| Esercizio facoltativo | Valutare `structlog` per riusare i campi di contesto |
-| Solo se utile agli esercizi | Endpoint per recuperare i risultati |
+
+## Decisioni prese
+
+Il 29 novembre 2026 abbiamo escluso dalla roadmap l'endpoint per recuperare i risultati. Un servizio dedicato riproporrebbe gli esercizi già disponibili su attese in coda, retry e riconsegna.
+
+Il 29 novembre 2026 abbiamo escluso dalla roadmap l'adozione di `structlog`. Il worker raggruppa già gli identificativi che riusa nei log, e il passo 7 copre i log strutturati e la correlazione con le trace. La libreria accorcerebbe alcune chiamate, con un guadagno di leggibilità limitato rispetto al lavoro di integrazione con l'output JSON e l'export OTLP.
 
 ## Registro dei collaudi applicativi
 
