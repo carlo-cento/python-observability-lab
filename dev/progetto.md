@@ -2,7 +2,7 @@
 
 Un progetto formativo per imparare a seguire una richiesta attraverso HTTP, un broker di messaggi e un worker asincrono. L'obiettivo è costruire un sistema piccolo ma osservabile: dalle trace si deve capire **dove** passa il tempo; dai log **che cosa** è successo.
 
-Questo documento descrive il **traguardo previsto** e l'ordine di realizzazione. Per sapere che cosa è già implementato, leggere [stato e prossimo passo](stato.md); per capire il sistema attuale, partire dalla [guida](../docs/README.md). Ogni incremento viene verificato prima di aggiungere il successivo.
+Questo documento descrive il **traguardo del laboratorio** e l'ordine di realizzazione. Ogni incremento viene verificato prima di aggiungere il successivo. Gli esiti sono nello [stato dello sviluppo](stato.md) e il sistema attuale è descritto nella [guida](../docs/README.md).
 
 ## Tematiche da esplorare
 
@@ -69,9 +69,9 @@ Ogni passo aggiunge un pezzo al sistema funzionante e si chiude con una prova co
 | **5 — Cache** | Lettura Redis prima di `upstream`, scrittura delle sole risposte riuscite con TTL e span dedicati per i comandi tentati. | Ripetere un codice evita HTTP fino alla scadenza. Con Redis fermo, il worker prosegue via HTTP. |
 | **6 — Guasti e riconsegna** | Retry con limite e attesa, dead letter queue e osservazione dei messaggi riconsegnati. | Un errore transitorio viene riprovato; uno persistente termina nella DLQ senza creare un ciclo infinito. |
 | **7 — Log correlati** | Eventi applicativi inviati via OTLP al Collector ed Elasticsearch per log e trace. Grafana Explore usa il campo indicizzato `TraceId` per aprire Jaeger. | Si trova un log di errore in Grafana e da lì si apre la trace della stessa richiesta. |
-| **8 — Riproducibilità** | Prova breve dello stack Compose in CI e procedura per il collaudo completo da checkout pulito. | La CI segue una richiesta fino a Grafana e Jaeger. Un checkout pulito avvia il laboratorio e riproduce i casi documentati. |
+| **8 — Riproducibilità** | Prova breve dello stack Compose in CI e procedura per il collaudo completo da checkout pulito. | La CI segue una richiesta fino a Grafana e Jaeger. Da checkout pulito si avvia il laboratorio, si riproducono i casi documentati e si apre la trace da Grafana Explore nel browser. |
 
-Lo [stato dello sviluppo](stato.md) riporta quali incrementi sono completati e gli esiti delle verifiche.
+Il percorso si conclude con il passo 8. Gli [esiti della verifica finale](stato.md#passo-8--riproducibilità) sono registrati nello stato dello sviluppo.
 
 La [CI essenziale su GitHub](sviluppo.md#ci-su-github) è stata anticipata prima del passo 2. Il passo 8 aggiunge la build Docker, l'avvio dello stack e la prova di una richiesta riuscita in CI. Le prove di guasto, persistenza e riconsegna restano nel [collaudo locale](sviluppo.md#collaudo-da-checkout-pulito).
 
@@ -89,9 +89,9 @@ L'idempotenza basata su `message_id` è un esercizio facoltativo rinviato. Il la
 
 Il passo 7 riusa gli eventi strutturati di `logging`.
 
-## Esperimenti da introdurre con i rispettivi passi
+## Esperimenti del percorso
 
-Le prove sul sistema attuale sono nella [guida agli esperimenti](../docs/esperimenti.md). Aggiungere istruzioni eseguibili alla guida quando il relativo comportamento viene implementato:
+La [guida agli esperimenti](../docs/esperimenti.md) raccoglie le prove eseguibili per ciascun comportamento.
 
 - **Passo 2, disponibile nella guida:** rimuovere e ripristinare la propagazione di `traceparent`; fermare il worker, accumulare attesa e confrontarla con i tempi della trace; osservare il flusso con Collector spento.
 - **Passo 3, disponibile nella guida** — Confrontare latenza HTTP, risposta 503 e timeout con un singolo tentativo.

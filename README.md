@@ -4,7 +4,7 @@ Progetto didattico in Python per seguire una richiesta tra servizi e comprendern
 
 ## Stato attuale
 
-Il laboratorio segue un batch da HTTP a RabbitMQ e al worker, con trace distribuite, cache Redis e gestione dei guasti. I **passi da 0 a 7** sono completati. Il **passo 8** ha superato i collaudi Compose locali. Restano da verificare il nuovo workflow su GitHub Actions e il clic da Grafana a Jaeger sullo stack del checkout pulito.
+Il laboratorio segue un batch da HTTP a RabbitMQ e al worker, con trace distribuite, cache Redis e gestione dei guasti. I **passi da 0 a 8** sono completati. Il passo 8 ha superato i collaudi Compose da checkout pulito, tutti e tre i job di GitHub Actions e la verifica nel browser da Grafana a Jaeger.
 
 ```mermaid
 flowchart LR
@@ -26,7 +26,7 @@ flowchart LR
 - Sono disponibili test unitari, test di integrazione, lint e un collaudo dei container.
 - Il [workflow CI](dev/sviluppo.md#ci-su-github) definisce test, controlli di qualità, build e una prova Compose che segue una richiesta fino a Grafana e Jaeger.
 
-Gli [esperimenti](docs/esperimenti.md) mostrano attese, concorrenza, cache, retry, riconsegna e correlazione tra log e trace. Gli esiti dei collaudi e il prossimo incremento sono in [dev/stato.md](dev/stato.md).
+Gli [esperimenti](docs/esperimenti.md) mostrano attese, concorrenza, cache, retry, riconsegna e correlazione tra log e trace. Gli esiti dei collaudi sono in [dev/stato.md](dev/stato.md).
 
 ## Avvio rapido
 
@@ -41,5 +41,5 @@ Attendere l'avvio dei servizi e inviare `{"codes":["ABC123"]}` a `POST /checks` 
 ## Documentazione
 
 - **Per capire il progetto:** [guida e indice](docs/README.md), con architettura, messaggistica, esperimenti e [glossario](docs/glossario.md).
-- **Per sviluppare:** [comandi e verifiche](dev/sviluppo.md), [stato e prossimo passo](dev/stato.md), [obiettivi e roadmap](dev/progetto.md).
+- **Per sviluppare:** [comandi e verifiche](dev/sviluppo.md), [stato e collaudi](dev/stato.md), [obiettivi e roadmap](dev/progetto.md).
 - **Per l'agente:** [istruzioni di lavoro](AGENTS.md).

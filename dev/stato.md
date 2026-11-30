@@ -1,6 +1,6 @@
 # Stato dello sviluppo
 
-Questo è il riferimento operativo per avanzamento, prossimo incremento e decisioni aperte. La [roadmap](progetto.md) descrive l'intero percorso; la [guida](../docs/README.md) spiega ciò che è implementato.
+Questo è il riferimento operativo per avanzamento, esiti dei collaudi e decisioni aperte. La [roadmap](progetto.md) descrive il percorso e la [guida](../docs/README.md) spiega ciò che è implementato.
 
 ## Incrementi implementati
 
@@ -14,7 +14,7 @@ Questo è il riferimento operativo per avanzamento, prossimo incremento e decisi
 | 5 — Cache | Risultati validati in Redis con TTL per codice, span per comando e fallback HTTP in caso di guasto della cache |
 | 6 — Guasti e riconsegna | Retry con attesa nel worker, policy RabbitMQ per la DLQ e trace per tentativo e consegna |
 | 7 — Log correlati | Log OTLP da API, worker e upstream. Elasticsearch conserva i log e le trace di Jaeger. Verificati il grafico del volume dei log e il clic da Grafana Explore alla trace in Jaeger |
-| 8 — Riproducibilità | Implementati la prova breve Compose in CI e il percorso da checkout pulito. Superati i collaudi Compose locali. Restano la prima esecuzione su GitHub e la verifica del clic Grafana → Jaeger sullo stack del checkout pulito |
+| 8 — Riproducibilità | Superati i collaudi Compose da checkout pulito, tutti e tre i job su GitHub Actions e il clic Grafana → Jaeger nel browser |
 
 `process_check` usa la cache oppure consulta upstream. L'ack segue un risultato valido. Una richiesta batch produce rami distinti nella stessa trace e i log JSON riportano gli ID applicativi e di tracing quando disponibili. Prefetch 4 e concorrenza 2 separano consegne senza settlement e handler attivi.
 
@@ -22,7 +22,7 @@ Questo è il riferimento operativo per avanzamento, prossimo incremento e decisi
 
 La CI di base è stata introdotta con due job. Il primo eseguiva test unitari, Ruff, formattazione, docstring e build. Il secondo eseguiva i test di integrazione con RabbitMQ, a cui si è aggiunto Redis al passo 5. Python 3.13 e `uv 0.13.7` installano le dipendenze dal lockfile. [Workflow attuale](sviluppo.md#ci-su-github)
 
-L'8 novembre 2026 l'utente ha confermato il funzionamento della CI di base su GitHub. I test di tracing dei primi due job usano exporter in memoria. Il [passo 8](#passo-8--verifica-ci-in-attesa) aggiunge un job con lo stack di telemetria completo.
+L'8 novembre 2026 l'utente ha confermato il funzionamento della CI di base su GitHub. I test di tracing dei primi due job usano exporter in memoria. Il [passo 8](#passo-8--riproducibilità) aggiunge un job con lo stack di telemetria completo.
 
 ## Passo 2 completato
 
@@ -72,11 +72,11 @@ Compose prepara `lab.checks.worker.dlq` e applica la policy alla coda classica e
 
 API, worker e upstream esportano via OTLP gli eventi prodotti con `log_event` e continuano a scrivere JSON su stdout. Collector Contrib `0.165.0` salva i log in Elasticsearch `8.19.26`. Jaeger `2.23.0` usa lo stesso Elasticsearch come storage delle trace. Grafana `13.3.2` interroga `lab-application-logs` e ricava l'indirizzo Jaeger da `TraceId`. Compose fissa le quattro immagini per digest. [Architettura](../docs/architettura.md#esportazione-e-consultazione-della-telemetria) · [Immagini Compose](../compose.yaml)
 
-## Passo 8 — verifica CI in attesa
+## Passo 8 — riproducibilità
 
 Il workflow aggiunge un job che costruisce l'immagine applicativa, avvia lo stack e segue una richiesta fino al log di ack in Grafana e alla trace in Jaeger. Il tag dell'immagine usa il nome del progetto Compose, così uno stack dedicato può ricostruire la propria immagine. La procedura da checkout pulito include i sette collaudi dei passi precedenti. [CI e collaudo](sviluppo.md#test-e-collaudo)
 
-I collaudi in container sono passati da checkout pulito, inclusa la verifica via API della destinazione del link. Il clic in Grafana Explore è stato verificato sullo stack del passo 7. Per chiudere il passo 8, restano la prima esecuzione dei tre job su GitHub e la ripetizione del clic sullo stack del checkout pulito. [Roadmap](progetto.md#piano-di-realizzazione) · [Verifica in Explore](../docs/esperimenti.md#aprire-una-trace-da-un-log-in-grafana)
+I collaudi in container sono passati da checkout pulito. Il 30 novembre 2026 l'utente ha confermato il successo di tutti e tre i job su GitHub Actions. Lo stesso giorno il clic da Grafana Explore ha aperto in Jaeger la trace corrispondente sullo stack del checkout pulito, completando il passo 8. [Esiti della CI](#30-novembre-2026--conferma-della-ci-del-passo-8) · [Collaudo nel browser](#30-novembre-2026--collaudo-nel-browser-del-passo-8) · [Roadmap](progetto.md#piano-di-realizzazione)
 
 ## Decisioni da prendere quando serviranno
 
@@ -623,7 +623,7 @@ Con il Collector fermo, la prova breve ha osservato `202`, ack e coda vuota ed �
 
 Ripetute le varianti guidate. Con la propagazione disattivata nella sola API sono comparse due trace. Con Jaeger fermo l'ack era ancora visibile in Grafana, e la stessa trace è tornata disponibile al riavvio. L'intervallo tra l'avvio dei primi due handler è stato inferiore a 1 ms con `asyncio.sleep(1)` e pari a 1,052 s con `time.sleep(1)`. Ripristinato il sorgente del worker e superata di nuovo la prova breve. In un secondo progetto con volume Elasticsearch nuovo, Grafana ha trovato sia `2026-01-02` sia `ABC123` in `code.keyword` dopo averli ricevuti in quest'ordine.
 
-Il collaudo del passo 7 ha verificato via API anche il log `WARNING`, il volume per livello, il link e la persistenza dopo la ricreazione di Elasticsearch e Jaeger. La verifica nel browser è stata interrotta perché lo strumento non ha potuto identificare l'URL corrente di Chrome. La prima esecuzione del workflow aggiornato su GitHub è ancora da verificare.
+Il collaudo del passo 7 ha verificato via API anche il log `WARNING`, il volume per livello, il link e la persistenza dopo la ricreazione di Elasticsearch e Jaeger. La verifica nel browser è stata interrotta perché lo strumento non ha potuto identificare l'URL corrente di Chrome.
 
 ### 30 novembre 2026 — correzioni dopo la review del passo 8
 
@@ -634,3 +634,19 @@ Separato l'avvio con porte dedicate dalla sequenza dei collaudi. La prova del ma
 Confrontati README, roadmap, guida e procedure con i sorgenti, gli script, Compose e il workflow della copia di lavoro. Aggiornati lo stato del passo 8, la descrizione della prova breve e la procedura per aprire una trace da Grafana Explore. Verificati **235 collegamenti locali**, di cui **128 con ancora**, nei 10 file Markdown versionati.
 
 Superati **165 test unitari**, **19 test di integrazione** con RabbitMQ e Redis, Ruff, formattazione, pydocstyle Google e build del pacchetto. Validati la configurazione Compose predefinita e l'esempio con porte dedicate. Nel checkout di lavoro senza `.env`, la build e l'avvio di uno stack nuovo hanno preceduto la prova breve e `verify_step7.py`, entrambe superate. La prova breve ha verificato il log `INFO` dell'ack e gli otto span della trace. Il passo 7 ha confermato via API il link per `processing_failed`, la persistenza dopo la ricreazione di Elasticsearch e Jaeger e la ripresa dell'export dopo il fermo del Collector.
+
+### 30 novembre 2026 — conferma della CI del passo 8
+
+L'utente ha riportato il successo di tutti e tre i job avviati dal push. [Esecuzione su GitHub Actions](https://github.com/carlo-cento/python-observability-lab/actions/runs/46430418057)
+
+| Job | Durata riportata | Dettagli |
+|---|---|---|
+| Collaudo Compose | 2 min | [Job su GitHub](https://github.com/carlo-cento/python-observability-lab/actions/runs/46430418057/job/141888375362) |
+| Integrazione RabbitMQ e Redis | 41 s | [Job su GitHub](https://github.com/carlo-cento/python-observability-lab/actions/runs/46430418057/job/141888374785) |
+| Test unitari e qualità | 29 s | [Job su GitHub](https://github.com/carlo-cento/python-observability-lab/actions/runs/46430418057/job/141888375297) |
+
+### 30 novembre 2026 — collaudo nel browser del passo 8
+
+Avviato uno stack Compose con volumi nuovi e porte dedicate da un clone pulito del commit `14fde93`, privo di `.env`. Superati l'avvio con build e `--wait` e `verify_step7.py`, inclusi il rifiuto in DLQ, la persistenza e la ripresa della telemetria dopo il riavvio del Collector.
+
+In Chrome, Grafana Explore ha mostrato una sola riga `processing_failed` e un evento di livello `warning` nel grafico del volume. **Apri in Jaeger** ha aperto la trace `3b0b664e3e130adfed569b090220d63b`, uguale al `TraceId` del log. Lo span `lab.checks receive` del worker aveva lo stesso `SpanId` del log (`8aa9886025f692a4`), tre figli `process_check` con risposte HTTP `503` e l'evento finale `message_rejected`. Fermato lo stack dedicato con `docker compose stop`, conservando i volumi. [Procedura in Explore](../docs/esperimenti.md#aprire-una-trace-da-un-log-in-grafana)

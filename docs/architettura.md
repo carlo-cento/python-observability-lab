@@ -122,4 +122,4 @@ Il runtime usa Python 3.13, `asyncio`, FastAPI/Uvicorn, Pydantic, `pydantic-sett
 
 Le immagini sono fissate tramite digest e le dipendenze tramite manifest e lockfile. Il [Dockerfile](../Dockerfile) copia il codice e lo installa rispettando `uv.lock`, senza modalità editable; dopo una modifica occorre ricostruire i container.
 
-La [pagina di stato](../dev/stato.md) indica il prossimo incremento.
+La [pagina di stato](../dev/stato.md) raccoglie gli esiti dei collaudi per ciascun incremento.

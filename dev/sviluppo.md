@@ -1,6 +1,6 @@
 # Sviluppo locale
 
-Comandi e procedure operative per lavorare sul repository. Leggere prima [stato e prossimo passo](stato.md) e [obiettivi e piano](progetto.md); le spiegazioni del comportamento sono nella [guida](../docs/README.md).
+Comandi e procedure operative per lavorare sul repository. Per orientarsi, consultare [stato e collaudi](stato.md) e [obiettivi e piano](progetto.md). Le spiegazioni del comportamento sono nella [guida](../docs/README.md).
 
 Tutti i comandi si eseguono dalla radice del repository. I comandi `uv` e `docker compose` riportati qui sono utilizzabili anche da PowerShell.
 
@@ -49,13 +49,13 @@ docker version
 docker compose version
 ```
 
-Preservare le modifiche e le configurazioni locali già presenti. Un remote non è necessario per lavorare in locale; il repository remoto è su GitHub e la [CI di base](#ci-su-github) è definita nel progetto.
+Preservare le modifiche e le configurazioni locali già presenti. Il repository remoto è su GitHub e il [workflow CI](#ci-su-github) è definito nel progetto. Le verifiche locali si possono eseguire anche su una copia senza remote.
 
-Su un nuovo checkout o dopo un cambio di macchina, seguire questa sequenza prima di aggiungere un incremento:
+Su un nuovo checkout o dopo un cambio di macchina, seguire questa sequenza per verificare l'ambiente.
 
 1. Riallineare l'ambiente con la [procedura di installazione](#prerequisiti-e-installazione) ed eseguire i [controlli locali](#controlli-locali).
 2. Seguire il [collaudo da checkout pulito](#collaudo-da-checkout-pulito) per avviare i servizi e verificare integrazione, prova breve e collaudi dei container.
-3. Risolvere eventuali problemi della base prima di introdurre altre funzionalità. Verificare in [stato.md](stato.md) l'ambito del prossimo passo.
+3. Confrontare i risultati con il [registro dei collaudi](stato.md#registro-dei-collaudi-applicativi) e risolvere eventuali problemi prima di modificare il codice.
 
 ## Avvio dei servizi
 
@@ -227,7 +227,7 @@ Tutti installano `uv 0.13.7`, Python dalla `.python-version` e le dipendenze con
 
 Il broker e Redis riusano immagini e healthcheck di [compose.yaml](../compose.yaml). In caso di errore il job mostra i log di entrambe le dipendenze. Al termine rimuove container, rete e volume del runner temporaneo. In locale conservare il volume RabbitMQ come descritto nelle [procedure di arresto](#arresto-e-modifiche-al-codice).
 
-Il job Compose prepara `vm.max_map_count` per Elasticsearch sul runner, usa un nome di progetto per esecuzione e mostra stato e log dei servizi in caso di errore. Rimuove poi i container, la rete, i volumi e il tag dell'immagine applicativa del proprio progetto temporaneo. Gli script `verify_step1.py`–`verify_step7.py` e le prove nel browser fanno parte del collaudo locale. [Stato della verifica su GitHub](stato.md#passo-8--verifica-ci-in-attesa)
+Il job Compose prepara `vm.max_map_count` per Elasticsearch sul runner, usa un nome di progetto per esecuzione e mostra stato e log dei servizi in caso di errore. Rimuove poi i container, la rete, i volumi e il tag dell'immagine applicativa del proprio progetto temporaneo. Gli script `verify_step1.py`–`verify_step7.py` e le prove nel browser fanno parte del collaudo locale. [Esiti della CI del passo 8](stato.md#30-novembre-2026--conferma-della-ci-del-passo-8)
 
 ### Integrazione con RabbitMQ e Redis
 

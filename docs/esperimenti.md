@@ -286,7 +286,7 @@ Usare lo stack del [collaudo da checkout pulito](../dev/sviluppo.md#collaudo-da-
 
 1. Aprire [Grafana Explore](http://localhost:3000/explore), selezionare `Log del laboratorio` e scegliere il tipo di query **Logs**. Usare la porta Grafana dello stack e un intervallo che includa il collaudo.
 2. Eseguire la query stampata dallo script oppure usare `message_id.keyword:"<message_id>" AND Body.keyword:"processing_failed"` inserendo l'ID del messaggio appena annotato. Deve apparire una riga e il grafico **Logs volume** deve contare un evento al livello `warning`.
-3. Espandere la riga `processing_failed`. Nella sezione **Links**, sotto `TraceId`, selezionare **Apri in Jaeger**. Verificare che la pagina abbia lo stesso ID e che il campo `SpanId` del log corrisponda allo span consumer del worker. Sotto quel consumer compaiono tre `process_check` e l'evento `message_rejected` chiude la consegna.
+3. Espandere la riga `processing_failed`. Nella sezione **Links**, sotto `TraceId`, selezionare **Apri in Jaeger**. Verificare che l'URL riporti lo stesso ID. Nella timeline aprire `lab.checks receive` del worker e confrontare lo `SpanID` in fondo ai dettagli con lo `SpanId` del log. Sotto lo span compaiono tre `process_check`. Nella sezione **Events** dello span, usare **show more...** per trovare l'evento finale `message_rejected`.
 4. Tornare in Explore e cercare `TraceId.keyword:"<trace_id>"`. Nella stessa trace si trovano la pubblicazione dell'API, i log del worker e i tre `lookup_completed` di upstream con `http_status_code=503`. Il log terminale usa livello `WARNING` e campo `outcome=failure`.
 
 ## Ritrovare log e trace dopo la ricreazione dei container
