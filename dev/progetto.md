@@ -85,7 +85,7 @@ Per leggere le attese si usano timestamp confrontabili tra processi: l'istante d
 
 Il passo 6 riprova i guasti transitori nella stessa consegna e usa `reject(requeue=False)` per gli esiti terminali. Una policy RabbitMQ instrada il reject alla DLQ e una nuova consegna apre un nuovo budget. [Riconsegna ed errori](../docs/messaggistica.md#riconsegna-ed-errori)
 
-L'idempotenza basata su `message_id` è un esercizio facoltativo rinviato. Il lavoro consiste in una lettura, adatta a osservare la semantica *at-least-once* durante la riconsegna.
+L'idempotenza del worker su `message_id` resta un esercizio facoltativo. Una scrittura persistente permetterebbe di mostrare come registrare l'identificativo nella stessa transazione della modifica. [Decisione e motivazione](stato.md#decisioni-prese)
 
 Il passo 7 riusa gli eventi strutturati di `logging`.
 

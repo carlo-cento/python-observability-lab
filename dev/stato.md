@@ -78,17 +78,13 @@ Il workflow aggiunge un job che costruisce l'immagine applicativa, avvia lo stac
 
 I collaudi in container sono passati da checkout pulito. Il 30 novembre 2026 l'utente ha confermato il successo di tutti e tre i job su GitHub Actions. Lo stesso giorno il clic da Grafana Explore ha aperto in Jaeger la trace corrispondente sullo stack del checkout pulito, completando il passo 8. [Esiti della CI](#30-novembre-2026--conferma-della-ci-del-passo-8) · [Collaudo nel browser](#30-novembre-2026--collaudo-nel-browser-del-passo-8) · [Roadmap](progetto.md#piano-di-realizzazione)
 
-## Decisioni da prendere quando serviranno
-
-| Quando | Decisione |
-|---|---|
-| Esercizio facoltativo | Idempotenza su `message_id`, rinviata a un incremento dedicato |
-
 ## Decisioni prese
 
 Il 29 novembre 2026 abbiamo escluso dalla roadmap l'endpoint per recuperare i risultati. Un servizio dedicato riproporrebbe gli esercizi già disponibili su attese in coda, retry e riconsegna.
 
 Il 29 novembre 2026 abbiamo escluso dalla roadmap l'adozione di `structlog`. Il worker raggruppa già gli identificativi che riusa nei log, e il passo 7 copre i log strutturati e la correlazione con le trace. La libreria accorcerebbe alcune chiamate, con un guadagno di leggibilità limitato rispetto al lavoro di integrazione con l'output JSON e l'export OTLP.
+
+Il 30 novembre 2026 abbiamo confermato che l'idempotenza su `message_id` resta un esercizio facoltativo. Il worker esegue una consultazione e una lettura ripetuta durante la riconsegna aiuta a osservare la semantica *at-least-once*. La scelta si potrà rivedere se il worker introdurrà una scrittura persistente da applicare una sola volta per operazione. [Riconsegna ed errori](../docs/messaggistica.md#riconsegna-ed-errori)
 
 ## Registro dei collaudi applicativi
 

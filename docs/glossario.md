@@ -188,7 +188,7 @@ Nuova consegna di un messaggio, per esempio dopo la perdita di una connessione p
 
 ### Idempotenza — esercizio facoltativo
 
-Proprietà per cui ripetere un'operazione mantiene lo stesso effetto applicativo di una singola esecuzione. Il piano propone di riconoscere il lavoro ripetuto tramite `message_id`; una nuova richiesta HTTP genera però nuovi ID. La cache per codice riusa risultati e ha uno scopo diverso.
+Proprietà per cui ripetere un'operazione mantiene lo stesso effetto applicativo di una singola esecuzione. Una riconsegna conserva il `message_id` e può ripetere la lettura. Una nuova richiesta HTTP genera nuovi ID. La cache per codice riusa risultati finché sono validi. [Decisione sul laboratorio](../dev/stato.md#decisioni-prese)
 
 ### Retry applicativo
 
