@@ -92,3 +92,58 @@ jobs:
       - name: Rimuovi le risorse del runner
         if: always()
         run: docker compose down --volumes
+
+  smoke:
+    name: Collaudo Compose
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      COMPOSE_PROJECT_NAME: observability-lab-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Installa uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.7"
+          enable-cache: true
+          cache-suffix: ${{ github.job }}
+
+      - name: Installa Python da .python-version
+        run: uv python install
+
+      - name: Installa le dipendenze dal lockfile
+        run: uv sync --locked
+
+      - name: Prepara il runner per Elasticsearch
+        run: sudo sysctl -w vm.max_map_count=1048576
+
+      - name: Valida Compose
+        run: docker compose config --quiet
+
+      - name: Costruisci l'immagine e avvia il laboratorio
+        run: docker compose up --build -d --wait --wait-timeout 180
+
+      - name: Segui una richiesta fino a Grafana e Jaeger
+        run: uv run --locked python -u scripts/verify_smoke.py
+
+      - name: Stato e log dei container in caso di errore
+        if: failure() && steps.checkout.outcome == 'success'
+        run: |
+          docker compose ps --all || true
+          docker compose logs --no-color
+
+      # Il progetto è univoco e i volumi contengono soltanto dati del collaudo.
+      - name: Rimuovi le risorse del collaudo
+        if: always() && steps.checkout.outcome == 'success'
+        run: |
+          docker compose down --volumes
+          image="${COMPOSE_PROJECT_NAME}:step7"
+          image_id="$(docker image ls --quiet --filter "reference=$image")"
+          if [ -n "$image_id" ]; then
+            docker image rm "$image"
+          fi

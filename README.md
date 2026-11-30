@@ -4,7 +4,7 @@ Progetto didattico in Python per seguire una richiesta tra servizi e comprendern
 
 ## Stato attuale
 
-Il laboratorio include i **passi da 0 a 7** con Docker Compose. Segue un batch da HTTP a RabbitMQ e al worker, con trace distribuite, cache Redis e gestione dei guasti.
+Il laboratorio segue un batch da HTTP a RabbitMQ e al worker, con trace distribuite, cache Redis e gestione dei guasti. I **passi da 0 a 7** sono completati. Il **passo 8** ha superato i collaudi Compose locali. Restano da verificare il nuovo workflow su GitHub Actions e il clic da Grafana a Jaeger sullo stack del checkout pulito.
 
 ```mermaid
 flowchart LR
@@ -24,7 +24,7 @@ flowchart LR
 - Sono implementati log JSON, persistenza dei messaggi in attesa, riconnessione e arresto controllato.
 - Gli span HTTP, AMQP e Redis mostrano quali dipendenze usa ogni messaggio. Elasticsearch conserva i log applicativi e le trace di Jaeger. Da un errore in Grafana Explore si può aprire la trace corrispondente in Jaeger.
 - Sono disponibili test unitari, test di integrazione, lint e un collaudo dei container.
-- È attiva una [CI GitHub Actions](dev/sviluppo.md#ci-su-github) per test, controlli di qualità e build.
+- Il [workflow CI](dev/sviluppo.md#ci-su-github) definisce test, controlli di qualità, build e una prova Compose che segue una richiesta fino a Grafana e Jaeger.
 
 Gli [esperimenti](docs/esperimenti.md) mostrano attese, concorrenza, cache, retry, riconsegna e correlazione tra log e trace. Gli esiti dei collaudi e il prossimo incremento sono in [dev/stato.md](dev/stato.md).
 

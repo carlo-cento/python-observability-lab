@@ -69,11 +69,11 @@ Ogni passo aggiunge un pezzo al sistema funzionante e si chiude con una prova co
 | **5 — Cache** | Lettura Redis prima di `upstream`, scrittura delle sole risposte riuscite con TTL e span dedicati per i comandi tentati. | Ripetere un codice evita HTTP fino alla scadenza. Con Redis fermo, il worker prosegue via HTTP. |
 | **6 — Guasti e riconsegna** | Retry con limite e attesa, dead letter queue e osservazione dei messaggi riconsegnati. | Un errore transitorio viene riprovato; uno persistente termina nella DLQ senza creare un ciclo infinito. |
 | **7 — Log correlati** | Eventi applicativi inviati via OTLP al Collector ed Elasticsearch per log e trace. Grafana Explore usa il campo indicizzato `TraceId` per aprire Jaeger. | Si trova un log di errore in Grafana e da lì si apre la trace della stessa richiesta. |
-| **8 — Riproducibilità** | Consolidamento della CI già attiva e delle istruzioni per gli esperimenti e l'avvio con Compose. | Un checkout pulito avvia il laboratorio e riproduce i casi documentati senza passaggi impliciti. |
+| **8 — Riproducibilità** | Prova breve dello stack Compose in CI e procedura per il collaudo completo da checkout pulito. | La CI segue una richiesta fino a Grafana e Jaeger. Un checkout pulito avvia il laboratorio e riproduce i casi documentati. |
 
 Lo [stato dello sviluppo](stato.md) riporta quali incrementi sono completati e gli esiti delle verifiche.
 
-La [CI essenziale su GitHub](sviluppo.md#ci-su-github), prevista nel passo 8, è stata anticipata prima del passo 2 per verificare automaticamente i test e i controlli già disponibili. Gli altri obiettivi di riproducibilità restano nel passo 8.
+La [CI essenziale su GitHub](sviluppo.md#ci-su-github) è stata anticipata prima del passo 2. Il passo 8 aggiunge la build Docker, l'avvio dello stack e la prova di una richiesta riuscita in CI. Le prove di guasto, persistenza e riconsegna restano nel [collaudo locale](sviluppo.md#collaudo-da-checkout-pulito).
 
 La persistenza del passo 1 richiede messaggi persistenti, coda ed exchange durable e conferme di pubblicazione. Il volume conserva i dati quando si ricrea il container; il riavvio del broker e la ricreazione del container sono due prove distinte, eseguite con il worker fermo e un messaggio confermato in attesa. Eliminare il volume azzera intenzionalmente lo stato del laboratorio.
 

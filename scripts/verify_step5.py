@@ -77,8 +77,16 @@ def assert_cache_failure_log(trace: dict, command: dict) -> None:
     assert failures[0]["error_type"] == attributes(command)["error.type"], failures
 
 
-def verify_trace(message_id: str, expected: str) -> None:
-    """Verifica catena causale, comandi Redis, esito applicativo e settlement."""
+def verify_trace(message_id: str, expected: str) -> dict:
+    """Verifica catena causale, comandi Redis, esito applicativo e settlement.
+
+    Args:
+        message_id: ID del messaggio già confermato dal worker.
+        expected: Esito atteso della lettura Redis: ``miss``, ``hit`` o ``error``.
+
+    Returns:
+        Trace con gli span verificati, utile per la correlazione con altri segnali.
+    """
     count = {"miss": 8, "hit": 5, "error": 7}[expected]
     operations = {SERVER, PRODUCER, CONSUMER, PROCESSING}
     if expected != "hit":
@@ -129,6 +137,7 @@ def verify_trace(message_id: str, expected: str) -> None:
     ]
     assert settlements == ["message_acked"], settlements
     print(f"OK cache {expected}, {count} span: {JAEGER}/trace/{trace['traceId']}")
+    return trace
 
 
 def verify_expiry() -> None:

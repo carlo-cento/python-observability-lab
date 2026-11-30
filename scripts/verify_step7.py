@@ -121,8 +121,15 @@ def verify_persistence(message_id: str, trace_id: str) -> None:
     print("OK log e trace conservati dopo la ricreazione di Elasticsearch e Jaeger")
 
 
-def verify_grafana(message_id: str, trace_id: str) -> None:
-    """Verifica in Explore riga, volume per livello e destinazione del data link."""
+def verify_grafana(message_id: str, trace_id: str, *, event: str, level: str) -> None:
+    """Verifica via API Grafana un evento indicizzato e il suo link Jaeger.
+
+    Args:
+        message_id: ID che identifica la riga insieme al nome dell'evento.
+        trace_id: ID esadecimale della trace attesa quando si segue il data link.
+        event: Nome dell'evento da cercare nell'indice dei log.
+        level: Livello atteso nel log e nel conteggio di Explore.
+    """
     status, datasource = request_json(f"{GRAFANA}/api/datasources/uid/{DATASOURCE}")
     assert status == 200, (status, datasource)
     settings = datasource["jsonData"]
@@ -130,7 +137,7 @@ def verify_grafana(message_id: str, trace_id: str) -> None:
     assert link["field"] == "TraceId", link
     assert link["urlDisplayLabel"] == "Apri in Jaeger", link
 
-    query = f'message_id.keyword:"{message_id}" AND Body.keyword:"processing_failed"'
+    query = f'message_id.keyword:"{message_id}" AND Body.keyword:"{event}"'
     base_query = {
         "datasource": {"type": "elasticsearch", "uid": DATASOURCE},
         "queryType": "logs",
@@ -178,8 +185,8 @@ def verify_grafana(message_id: str, trace_id: str) -> None:
             strict=True,
         )
     )
-    assert columns["Body"] == ["processing_failed"], columns["Body"]
-    assert columns["level"] == ["WARNING"], columns["level"]
+    assert columns["Body"] == [event], columns["Body"]
+    assert columns["level"] == [level], columns["level"]
     assert columns["TraceId"] == [trace_id], columns["TraceId"]
     volume = response["results"]["log-volume-A"]
     assert volume["status"] == 200, volume
@@ -187,7 +194,7 @@ def verify_grafana(message_id: str, trace_id: str) -> None:
         series["schema"]["name"].casefold(): sum(series["data"]["values"][1])
         for series in volume["frames"]
     }
-    assert counts_by_level.get("warning") == 1, counts_by_level
+    assert counts_by_level.get(level.casefold()) == 1, counts_by_level
     url = link["url"].replace("${__value.raw}", columns["TraceId"][0])
     assert url == f"{JAEGER}/trace/{trace_id}", url
     with urlopen(url, timeout=7) as page:
@@ -227,10 +234,11 @@ def main() -> None:
     with worker_overrides(WORKER_SCENARIO):
         try:
             scenario(status=503)
-            # Su un indice nuovo il primo codice ha il formato di una data.
             message_id, trace_id = verify_failure("2026-01-02")
             verify_persistence(message_id, trace_id)
-            verify_grafana(message_id, trace_id)
+            verify_grafana(
+                message_id, trace_id, event="processing_failed", level="WARNING"
+            )
             scenario()
             verify_collector_outage(run)
         finally:

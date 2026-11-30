@@ -54,7 +54,7 @@ Preservare le modifiche e le configurazioni locali già presenti. Un remote non 
 Su un nuovo checkout o dopo un cambio di macchina, seguire questa sequenza prima di aggiungere un incremento:
 
 1. Riallineare l'ambiente con la [procedura di installazione](#prerequisiti-e-installazione) ed eseguire i [controlli locali](#controlli-locali).
-2. Avviare i servizi, seguire una [richiesta fino all'ack dello stesso `message_id`](../docs/esperimenti.md#seguire-una-richiesta), eseguire test di integrazione e collaudo dei container secondo le [condizioni d'uso](#test-e-collaudo).
+2. Seguire il [collaudo da checkout pulito](#collaudo-da-checkout-pulito) per avviare i servizi e verificare integrazione, prova breve e collaudi dei container.
 3. Risolvere eventuali problemi della base prima di introdurre altre funzionalità. Verificare in [stato.md](stato.md) l'ambito del prossimo passo.
 
 ## Avvio dei servizi
@@ -74,7 +74,7 @@ Il primo avvio scarica immagini e dipendenze. Dopo il controllo di salute di Rab
 
 Jaeger attende che Elasticsearch sia healthy. `elasticsearch-init` attende lo stesso controllo e prepara il mapping dell'indice `lab-application-logs`. Collector e Grafana attendono che l'inizializzatore termini con codice `0`. Su un indice nuovo `SeverityText` è `keyword`. Se l'indice esistente lo ha già come `text`, l'inizializzatore abilita `fielddata` sul solo livello, che nel laboratorio ha pochi valori. L'aggiornamento conserva i log indicizzati. In caso di errore leggere `docker compose logs elasticsearch-init`. [Configurazione Compose](../compose.yaml)
 
-Il mapping dichiara `code` come testo anche quando il primo valore ha il formato di una data. Se un indice preesistente ha già `code` come `date`, l'inizializzatore abilita `ignore_malformed` per quel campo. I nuovi log restano consultabili per `message_id` e mostrano il codice originale. In quell'indice il filtro per `code` continua a operare sui soli valori compatibili con una data.
+Il mapping dichiara `code` come testo anche quando il primo valore ha il formato di una data. Il sotto-campo `code.keyword` supporta la ricerca esatta per valori fino a 256 caratteri. Se un indice preesistente ha già `code` come `date`, l'inizializzatore abilita `ignore_malformed` per quel campo. I nuovi log restano consultabili per `message_id` e mostrano il codice originale. In quell'indice il filtro per `code` continua a operare sui soli valori compatibili con una data.
 
 Per aggiornare uno stack precedente, fermare API e worker con `docker compose stop api worker`, poi usare `docker compose up --build -d`. L'inizializzazione si può ripetere sulla stessa coda e sullo stesso volume, anche con messaggi in attesa. In caso di errore leggere `docker compose logs rabbitmq-init` e verificare l'accesso all'API di gestione con l'utente del broker. Dal passo 7 i dati già indicizzati rimangono in `elasticsearch-data`. Le trace del precedente backend in memoria erano disponibili solo finché il vecchio processo Jaeger restava in esecuzione.
 
@@ -215,18 +215,19 @@ Il [test del pacchetto](../tests/test_package.py) verifica che `observability_la
 
 ### CI su GitHub
 
-Il workflow [ci.yml](../.github/workflows/ci.yml) esegue due job indipendenti su runner GitHub Ubuntu 24.04, a ogni push su `main`, per le pull request e con avvio manuale dalla scheda Actions:
+Il workflow [ci.yml](../.github/workflows/ci.yml) esegue tre job indipendenti su runner GitHub Ubuntu 24.04, a ogni push su `main`, per le pull request e con avvio manuale dalla scheda Actions.
 
 | Job | Controlli |
 |---|---|
 | `Test unitari e qualità` | Ruff, formattazione, docstring, test predefiniti e build di wheel e archivio sorgente |
 | `Integrazione RabbitMQ e Redis` | Validazione Compose, avvio di broker e Redis con attesa degli healthcheck e test `integration` |
+| `Collaudo Compose` | Build dell'immagine applicativa, avvio completo e prova di una richiesta fino al log di ack in Grafana e alla trace in Jaeger |
 
-Entrambi installano `uv 0.13.7`, Python dalla `.python-version` e le dipendenze con `uv sync --locked`. La configurazione segue la [guida ufficiale uv per GitHub Actions](https://docs.astral.sh/uv/guides/integration/github/). Le action sono fissate a commit con la versione indicata nel commento; il token ha solo `contents: read`. La cache uv è separata per job e le esecuzioni superate da nuovi commit vengono annullate.
+Tutti installano `uv 0.13.7`, Python dalla `.python-version` e le dipendenze con `uv sync --locked`. Le action sono fissate a commit con la versione indicata nel commento. Il token ha solo `contents: read`, la cache uv è separata per job e le esecuzioni superate da nuovi commit vengono annullate. [Guida ufficiale uv per GitHub Actions](https://docs.astral.sh/uv/guides/integration/github/)
 
 Il broker e Redis riusano immagini e healthcheck di [compose.yaml](../compose.yaml). In caso di errore il job mostra i log di entrambe le dipendenze. Al termine rimuove container, rete e volume del runner temporaneo. In locale conservare il volume RabbitMQ come descritto nelle [procedure di arresto](#arresto-e-modifiche-al-codice).
 
-La build verifica il pacchetto Python. La build Docker e gli script `verify_step1.py`–`verify_step7.py` fanno parte del collaudo locale completo. In CI i test di telemetria usano exporter di test e funzionano senza lo stack di osservabilità. Per ogni esecuzione, verificare entrambi i job nella scheda Actions. [Collaudo locale](#collaudo-dei-servizi-in-container) · [Prima conferma su GitHub](stato.md#8-novembre-2026--conferma-della-ci-su-github)
+Il job Compose prepara `vm.max_map_count` per Elasticsearch sul runner, usa un nome di progetto per esecuzione e mostra stato e log dei servizi in caso di errore. Rimuove poi i container, la rete, i volumi e il tag dell'immagine applicativa del proprio progetto temporaneo. Gli script `verify_step1.py`–`verify_step7.py` e le prove nel browser fanno parte del collaudo locale. [Stato della verifica su GitHub](stato.md#passo-8--verifica-ci-in-attesa)
 
 ### Integrazione con RabbitMQ e Redis
 
@@ -243,10 +244,27 @@ Le prove batch verificano sei messaggi, incluso un codice ripetuto, 31 span nell
 
 La prova di riconsegna attende il messaggio con un consumer e timeout di cinque secondi: dopo la chiusura della prima connessione, RabbitMQ può non averlo ancora riaccodato. `queue.get(timeout=5)` usa `basic.get` e può rispondere subito `QueueEmpty`; il timeout limita l'operazione, senza attendere che la coda si riempia. La pulizia elimina le sole risorse uniche del test anche se rimangono messaggi o consumer dopo un fallimento.
 
+### Collaudo da checkout pulito
+
+Usare un checkout appena ottenuto, senza `.env`, e una nuova shell priva di override del laboratorio. Con Docker avviato, verificare che le [porte predefinite](#avvio-dei-servizi) siano libere. Se sono occupate, prendere dall'[esempio con porte dedicate](#avvio-di-uno-stack-dedicato) le variabili delle porte e gli URL dei test di integrazione. Eseguire poi i comandi di collaudo qui sotto.
+
+Nella stessa shell scegliere per `COMPOSE_PROJECT_NAME` un nome mai usato per il laboratorio, anche quando si usano porte dedicate. Per esempio, da PowerShell usare `$env:COMPOSE_PROJECT_NAME = 'observability-lab-step8'` o, da shell POSIX, `export COMPOSE_PROJECT_NAME=observability-lab-step8`. Il nome isola container, rete, volumi e il tag dell'immagine applicativa. Cambiarlo per ripetere una prova che richiede volumi nuovi.
+
+```sh
+uv sync --locked
+docker compose config --quiet
+docker compose up --build -d --wait --wait-timeout 180
+uv run --locked pytest -m integration
+uv run --locked python -u scripts/verify_smoke.py
+```
+
+Lo script [verify_smoke.py](../scripts/verify_smoke.py) invia un codice nuovo, attende l'ack e verifica una trace di otto span, con miss Redis, chiamata HTTP e scrittura in cache. Incrocia il log `message_acked` di Elasticsearch con lo span consumer e verifica via API Grafana la riga `INFO`, il conteggio per livello e l'URL Jaeger. L'output include l'ID del messaggio, la query Grafana e l'URL Jaeger. Eseguirlo con upstream nello scenario di successo, Redis disponibile, TTL positivo, propagazione predefinita e coda di lavoro vuota.
+
+Proseguire con i sette collaudi qui sotto e con gli [esperimenti guidati](../docs/esperimenti.md#prove-disponibili-e-passi-successivi). Eseguire un collaudo alla volta, senza richieste concorrenti. In caso di errore, fermare la sequenza e raccogliere `docker compose ps --all` e `docker compose logs --no-color` dalla stessa shell. Al termine della sequenza e della [verifica del link in Explore](../docs/esperimenti.md#aprire-una-trace-da-un-log-in-grafana), `docker compose stop` ferma il progetto dedicato conservando i dati delle prove.
+
 ### Collaudo dei servizi in container
 
 ```sh
-docker compose up --build -d
 uv run --locked python scripts/verify_step1.py
 uv run --locked python -u scripts/verify_step2.py
 uv run --locked python -u scripts/verify_step3.py
@@ -256,7 +274,7 @@ uv run --locked python -u scripts/verify_step6.py
 uv run --locked python -u scripts/verify_step7.py
 ```
 
-Gli script leggono da ambiente e `.env` le porte HTTP e le credenziali della console. Tutti chiamano l'API del laboratorio e quella di gestione di RabbitMQ e cercano la coda `lab.checks.worker` nel virtual host `/`. Quando serve la DLQ, cercano `lab.checks.worker.dlq`. I passi 2–7 consultano Jaeger. Il passo 5 interroga Redis e il passo 7 interroga Elasticsearch e Grafana. I passi 1, 2 e 5 richiedono lo scenario di successo. [Topologia predefinita](../docs/messaggistica.md#topologia-e-contenuto-amqp) · [Avvio di uno stack dedicato](#avvio-di-uno-stack-dedicato)
+Avviare prima lo stack come indicato nel [collaudo da checkout pulito](#collaudo-da-checkout-pulito). Gli script leggono da ambiente e `.env` le porte HTTP e le credenziali della console. Tutti chiamano l'API del laboratorio e quella di gestione di RabbitMQ e cercano la coda `lab.checks.worker` nel virtual host `/`. Quando serve la DLQ, cercano `lab.checks.worker.dlq`. I passi 2–7 consultano Jaeger. Il passo 5 interroga Redis e il passo 7 interroga Elasticsearch e Grafana. I passi 1, 2 e 5 richiedono lo scenario di successo. [Topologia predefinita](../docs/messaggistica.md#topologia-e-contenuto-amqp)
 
 I passi 2–4 ricreano il worker con TTL a zero per isolare HTTP e ripristinano il valore risolto da Compose al termine, anche se un'asserzione fallisce. Eseguire gli script in sequenza e senza altre richieste in corso.
 
@@ -280,7 +298,7 @@ Eseguire [verify_step7.py](../scripts/verify_step7.py) su uno stack dedicato gi�
 
 #### Avvio di uno stack dedicato
 
-Aprire una nuova sessione PowerShell nella radice del repository. Scegliere un nome di progetto distinto e porte libere sul computer. Per esempio, questi valori permettono di eseguire il passo 7 accanto a uno stack sulle porte predefinite.
+Aprire una nuova sessione PowerShell nella radice del repository. Scegliere un nome di progetto distinto e porte libere sul computer. I valori dell'esempio permettono di avviare il laboratorio accanto a uno stack sulle porte predefinite.
 
 ```powershell
 $env:COMPOSE_PROJECT_NAME = 'observability-lab-collaudo'
@@ -294,11 +312,17 @@ $env:LAB_JAEGER_PORT = '26686'
 $env:LAB_ELASTICSEARCH_PORT = '29200'
 $env:LAB_GRAFANA_PORT = '23000'
 $env:LAB_UPSTREAM_TIMEOUT = '2'
-docker compose up --build -d
-uv run --locked python -u scripts/verify_step7.py
+docker compose up --build -d --wait --wait-timeout 180
 ```
 
-Tenere la stessa sessione per i comandi Compose e gli script di collaudo. Grafana e Jaeger rispondono sulle porte 23000 e 26686 dell'esempio. Per eseguire anche i test `integration` sullo stack dedicato, adeguare le porte di `LAB_AMQP_URL` e `LAB_REDIS_URL` del processo locale. La porta di gestione è già impostata da `LAB_MANAGEMENT_PORT`. Se si usa `LAB_BROKER_MANAGEMENT_URL`, adeguare anche quell'URL. Al termine, `docker compose stop` nella stessa sessione ferma lo stack dedicato e conserva i dati del collaudo.
+Tenere la stessa sessione per Compose e per gli script. Grafana e Jaeger rispondono sulle porte 23000 e 26686 dell'esempio. Per eseguire i test di integrazione con queste porte e le credenziali predefinite, impostare anche gli URL usati dai client locali.
+
+```powershell
+$env:LAB_AMQP_URL = 'amqp://lab:lab@127.0.0.1:25672/'
+$env:LAB_REDIS_URL = 'redis://127.0.0.1:26379/0'
+```
+
+La porta di gestione è già impostata da `LAB_MANAGEMENT_PORT`. Se si usa `LAB_BROKER_MANAGEMENT_URL`, adeguare anche quell'URL. Al termine, `docker compose stop` nella stessa sessione ferma lo stack dedicato e conserva i dati del collaudo.
 
 #### Ricreare Elasticsearch e Jaeger
 

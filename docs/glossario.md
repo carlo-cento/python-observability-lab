@@ -462,7 +462,7 @@ Una docstring documenta un modulo, una classe o una funzione nel codice Python. 
 
 ### CI (Continuous Integration)
 
-Esecuzione automatica di controlli quando si integrano modifiche al repository. La [CI GitHub Actions](../dev/sviluppo.md#ci-su-github) esegue test unitari, controlli di qualità, build del pacchetto e test di integrazione con RabbitMQ e Redis. La prima versione della CI è stata anticipata rispetto al passo 8. Lo [stato dello sviluppo](../dev/stato.md#ci-di-base-prima-del-passo-2) riporta la conferma iniziale su GitHub e le verifiche locali.
+Esecuzione automatica di controlli quando si integrano modifiche al repository. Il workflow GitHub Actions esegue test unitari, controlli di qualità, build del pacchetto, test di integrazione con RabbitMQ e Redis e una prova Compose fino a Grafana e Jaeger. [Job e verifiche](../dev/sviluppo.md#ci-su-github) · [CI di base](../dev/stato.md#ci-di-base-prima-del-passo-2)
 
 ## Distinzioni da ricordare
 

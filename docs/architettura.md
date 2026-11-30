@@ -112,6 +112,7 @@ Grafana Explore interroga l'indice `lab-application-logs` e mostra il volume dei
 | [broker_setup.py](../src/observability_lab/broker_setup.py) | Configura la DLQ e verifica l'instradamento della policy effettiva sulla coda di lavoro |
 | [verify_step6.py](../scripts/verify_step6.py) | Verifica recupero, esaurimento, riconsegna dopo interruzione e cache per tentativo |
 | [verify_step7.py](../scripts/verify_step7.py) | Verifica campi indicizzati, query e volume dei log in Grafana, link a Jaeger, persistenza e ripresa dell'export dopo un guasto del Collector |
+| [verify_smoke.py](../scripts/verify_smoke.py) | Segue una richiesta riuscita fino all'ack e verifica il percorso Redis e HTTP, il log in Grafana e la trace Jaeger. Riusa le verifiche dei passi precedenti nel collaudo breve del passo 8 |
 
 Per leggere il codice, seguire contratti → API → messaggistica → worker, quindi i [test](../tests/). Questi ultimi mostrano anche i percorsi di errore e i limiti delle garanzie.
 

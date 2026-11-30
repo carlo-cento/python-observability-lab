@@ -282,10 +282,10 @@ In Jaeger, seguire i tre rami che partono dallo span del `POST /checks`. Le due 
 
 ## Aprire una trace da un log in Grafana
 
-Eseguire il collaudo del passo 7 su uno stack dedicato. Lo script invia il codice `2026-01-02` con upstream impostato a `503` e cache disattivata, attende il rifiuto dopo tre tentativi e stampa la query e il link Jaeger. Per la sola prova di correlazione si può anche impostare lo [scenario HTTP](../dev/sviluppo.md#scenario-http-di-upstream) a `503` e inviare un codice nuovo con cache disattivata. [Avvio e collaudo](../dev/sviluppo.md#avvio-di-uno-stack-dedicato)
+Usare lo stack del [collaudo da checkout pulito](../dev/sviluppo.md#collaudo-da-checkout-pulito) e la query già stampata dal passo 7. Per eseguire solo questa prova, avviare uno [stack dedicato](../dev/sviluppo.md#avvio-di-uno-stack-dedicato) ed eseguire `uv run --locked python -u scripts/verify_step7.py`. Lo script invia il codice `2026-01-02` con upstream impostato a `503` e cache disattivata, attende il rifiuto dopo tre tentativi e stampa la query e il link Jaeger. Per generare il log manualmente, impostare lo [scenario HTTP](../dev/sviluppo.md#scenario-http-di-upstream) a `503`, disattivare la cache, mantenere tre tentativi e annotare il `message_id` della richiesta.
 
 1. Aprire [Grafana Explore](http://localhost:3000/explore), selezionare `Log del laboratorio` e scegliere il tipo di query **Logs**. Usare la porta Grafana dello stack e un intervallo che includa il collaudo.
-2. Eseguire la query stampata dallo script, nel formato `message_id.keyword:"<message_id>" AND Body.keyword:"processing_failed"`. Deve apparire una riga e il grafico **Logs volume** deve contare un evento al livello `warning`.
+2. Eseguire la query stampata dallo script oppure usare `message_id.keyword:"<message_id>" AND Body.keyword:"processing_failed"` inserendo l'ID del messaggio appena annotato. Deve apparire una riga e il grafico **Logs volume** deve contare un evento al livello `warning`.
 3. Espandere la riga `processing_failed`. Nella sezione **Links**, sotto `TraceId`, selezionare **Apri in Jaeger**. Verificare che la pagina abbia lo stesso ID e che il campo `SpanId` del log corrisponda allo span consumer del worker. Sotto quel consumer compaiono tre `process_check` e l'evento `message_rejected` chiude la consegna.
 4. Tornare in Explore e cercare `TraceId.keyword:"<trace_id>"`. Nella stessa trace si trovano la pubblicazione dell'API, i log del worker e i tre `lookup_completed` di upstream con `http_status_code=503`. Il log terminale usa livello `WARNING` e campo `outcome=failure`.
 
@@ -295,7 +295,7 @@ Conservare la query per `processing_failed` e l'URL della relativa trace. [Ricre
 
 ## Cercare codici con formati diversi
 
-Su uno [stack dedicato con un volume nuovo](../dev/sviluppo.md#avvio-di-uno-stack-dedicato), usare upstream a `200` e inviare prima `2026-01-02`. Attendere l'ack e il log in Explore, poi inviare `ABC123`. Cercare entrambi i codici nella stessa query.
+Avviare uno [stack dedicato](../dev/sviluppo.md#avvio-di-uno-stack-dedicato) con un nome di progetto mai usato, così Elasticsearch monta un volume nuovo. Con upstream a `200`, inviare `2026-01-02` come primo codice, prima di eseguire la prova breve o gli altri collaudi. Attendere l'ack e il log in Explore, poi inviare `ABC123`. Cercare entrambi i codici nella stessa query.
 
 ```text
 code.keyword:"2026-01-02" OR code.keyword:"ABC123"
@@ -305,6 +305,6 @@ Entrambi i codici devono essere ricercabili. Con il mapping dinamico, il primo v
 
 ## Prove disponibili e passi successivi
 
-I test di integrazione coprono anche mancato instradamento, body invalido e riconsegna di un messaggio senza ack. Lo script sui container rende ripetibili le prove complete di flusso, persistenza, riconnessione e shutdown: comandi e condizioni d'uso sono in [sviluppo locale](../dev/sviluppo.md#test-e-collaudo).
+Per partire da un nuovo checkout, seguire il [collaudo da checkout pulito](../dev/sviluppo.md#collaudo-da-checkout-pulito). La prova breve verifica via API Grafana e Jaeger un singolo ack. I sette collaudi dei container coprono anche persistenza, riconnessione, shutdown, trace, concorrenza, cache e guasti. [Comandi e prerequisiti](../dev/sviluppo.md#collaudo-dei-servizi-in-container)
 
-Gli script dei passi 2–7 coprono trace, HTTP, concorrenza, cache, gestione dei guasti e correlazione con i log. [Comandi e prerequisiti dei collaudi](../dev/sviluppo.md#collaudo-dei-servizi-in-container)
+Dopo i collaudi, usare la query del passo 7 per [aprire la trace da Grafana](#aprire-una-trace-da-un-log-in-grafana) e ripetere le varianti manuali. Eseguire la [prova del mapping](#cercare-codici-con-formati-diversi) su un progetto separato con un volume Elasticsearch nuovo. Per [bloccare l'event loop](#bloccare-temporaneamente-levent-loop), usare il checkout dedicato e ripristinare codice e TTL prima di passare agli altri esperimenti.
