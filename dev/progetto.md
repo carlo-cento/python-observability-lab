@@ -1,6 +1,6 @@
 # Obiettivi e piano del laboratorio
 
-Un progetto formativo per imparare a seguire una richiesta attraverso HTTP, un broker di messaggi e un worker asincrono. L'obiettivo è costruire un sistema piccolo ma osservabile: dalle trace si deve capire **dove** passa il tempo; dai log **che cosa** è successo.
+Un progetto formativo per imparare a seguire una richiesta attraverso HTTP, un broker di messaggi e un worker asincrono. Le trace mostrano dove passa il tempo, i log riportano cosa è successo e le metriche permettono di confrontare tempi ed esiti su molte consegne.
 
 Questo documento descrive il **traguardo del laboratorio** e l'ordine di realizzazione. Ogni incremento viene verificato prima di aggiungere il successivo. Gli esiti sono nello [stato dello sviluppo](stato.md) e il sistema attuale è descritto nella [guida](../docs/README.md).
 
@@ -9,6 +9,7 @@ Questo documento descrive il **traguardo del laboratorio** e l'ordine di realizz
 - **Tracing distribuito:** leggere una trace, distinguere la latenza di consegna dall'attesa e dall'elaborazione nel worker e individuare il collo di bottiglia. Una trace collega l'intero percorso; gli span rappresentano le operazioni e le loro relazioni temporali e causali.
 - **Context propagation:** trasportare il contesto OpenTelemetry attraverso RabbitMQ e confrontare la propagazione manuale con quella automatica.
 - **Logging strutturato:** emettere eventi con campi interrogabili e passare da un log alla trace della stessa richiesta.
+- **Metriche:** confrontare durate, esiti e retry su un insieme di consegne con Prometheus e Grafana.
 - **Architettura a eventi:** comprendere exchange, binding, code, producer, consumer, ack, riconsegna e dead letter queue.
 - **Concorrenza asincrona:** osservare come più lavori avanzano durante le attese di rete e come cambia il comportamento del worker. Una chiamata bloccante può bloccare l'event loop e ostacolare anche gli altri lavori.
 - **Caching:** usare Redis con chiavi e TTL motivati, distinguendo cache hit, cache miss ed eventuali duplicati.
@@ -29,13 +30,15 @@ flowchart LR
     worker -->|"cache miss"| upstream["upstream HTTP"]
 ```
 
-Raccolta di trace e log prevista:
+Raccolta della telemetria prevista
 
 ```mermaid
 flowchart LR
     services["API / worker / upstream"] --> collector["OpenTelemetry Collector"]
     collector --> jaeger["Jaeger"] --> traces["Elasticsearch<br/>trace"]
     collector --> logs["Elasticsearch<br/>log"] --> grafana["Grafana"]
+    prometheus["Prometheus"] -->|"scrape delle metriche del worker"| collector
+    grafana -->|"query delle metriche"| prometheus
 ```
 
 La consultazione per codice è una scelta pratica, non un vincolo di dominio: chiavi ripetute rendono la cache osservabile; più codici nella stessa richiesta rendono visibile la concorrenza; `upstream` dà alla trace un secondo salto tra processi.
@@ -48,12 +51,12 @@ La consultazione per codice è una scelta pratica, non un vincolo di dominio: ch
 | Worker e integrazioni | `aio-pika`, `httpx.AsyncClient`, `redis.asyncio` |
 | Contratti e configurazione | Pydantic, `pydantic-settings` |
 | Messaggistica e cache | RabbitMQ, Redis |
-| Osservabilità | OpenTelemetry SDK e Collector, `logging`, Jaeger, Elasticsearch, Grafana |
+| Osservabilità | OpenTelemetry SDK e Collector, `logging`, Jaeger, Elasticsearch, Prometheus, Grafana |
 | Sviluppo locale | `uv`, pytest, Docker Compose |
 
 Il worker è un processo asincrono; non ha bisogno di un server HTTP. `aio-pika` è scelto per usare `await` lungo il percorso di rete e mantenere leggibile l'esperimento sulla concorrenza. Pika offre anche un adapter `asyncio`: la scelta qui riguarda l'API più adatta all'esercizio, non una limitazione del protocollo o di Pika.
 
-Le versioni delle dipendenze e delle immagini vengono fissate quando ciascun componente entra nel progetto. Le dipendenze di sviluppo e il backend di build sono fissati in [pyproject.toml](../pyproject.toml); [uv.lock](../uv.lock) registra anche le versioni e gli hash delle dipendenze transitive. Prometheus e le metriche potranno essere aggiunti dopo il percorso principale su log e trace.
+Le versioni delle dipendenze e delle immagini vengono fissate quando ciascun componente entra nel progetto. Le dipendenze di sviluppo e il backend di build sono fissati in [pyproject.toml](../pyproject.toml). [uv.lock](../uv.lock) registra anche le versioni e gli hash delle dipendenze transitive.
 
 ## Piano di realizzazione
 
@@ -70,10 +73,11 @@ Ogni passo aggiunge un pezzo al sistema funzionante e si chiude con una prova co
 | **6 — Guasti e riconsegna** | Retry con limite e attesa, dead letter queue e osservazione dei messaggi riconsegnati. | Un errore transitorio viene riprovato; uno persistente termina nella DLQ senza creare un ciclo infinito. |
 | **7 — Log correlati** | Eventi applicativi inviati via OTLP al Collector ed Elasticsearch per log e trace. Grafana Explore usa il campo indicizzato `TraceId` per aprire Jaeger. | Si trova un log di errore in Grafana e da lì si apre la trace della stessa richiesta. |
 | **8 — Riproducibilità** | Prova breve dello stack Compose in CI e procedura per il collaudo completo da checkout pulito. | La CI segue una richiesta fino a Grafana e Jaeger. Da checkout pulito si avvia il laboratorio, si riproducono i casi documentati e si apre la trace da Grafana Explore nel browser. |
+| **9 — Metriche** | Il worker registra durate, esiti e retry via OTLP. Prometheus interroga il Collector e Grafana visualizza le serie aggregate. | Una richiesta produce le osservazioni attese in Grafana. Tre scenari con upstream verificano due ack, un reject e tre retry pianificati. |
 
-Il percorso si conclude con il passo 8. Gli [esiti della verifica finale](stato.md#passo-8--riproducibilità) sono registrati nello stato dello sviluppo.
+Il passo 8 conclude il percorso su log e trace. Il passo 9 lo estende alle metriche del worker. Gli [esiti dei collaudi](stato.md#registro-dei-collaudi-applicativi) sono registrati nello stato dello sviluppo.
 
-La [CI essenziale su GitHub](sviluppo.md#ci-su-github) è stata anticipata prima del passo 2. Il passo 8 aggiunge la build Docker, l'avvio dello stack e la prova di una richiesta riuscita in CI. Le prove di guasto, persistenza e riconsegna restano nel [collaudo locale](sviluppo.md#collaudo-da-checkout-pulito).
+La CI essenziale è stata anticipata prima del passo 2. Il passo 8 aggiunge la build Docker, l'avvio dello stack e la prova di una richiesta riuscita. Il passo 9 estende la stessa prova alle metriche. Il collaudo locale copre anche guasti, persistenza e riconsegna. [CI su GitHub](sviluppo.md#ci-su-github) · [Collaudo locale](sviluppo.md#collaudo-da-checkout-pulito)
 
 La persistenza del passo 1 richiede messaggi persistenti, coda ed exchange durable e conferme di pubblicazione. Il volume conserva i dati quando si ricrea il container; il riavvio del broker e la ricreazione del container sono due prove distinte, eseguite con il worker fermo e un messaggio confermato in attesa. Eliminare il volume azzera intenzionalmente lo stato del laboratorio.
 
@@ -85,9 +89,7 @@ Per leggere le attese si usano timestamp confrontabili tra processi: l'istante d
 
 Il passo 6 riprova i guasti transitori nella stessa consegna e usa `reject(requeue=False)` per gli esiti terminali. Una policy RabbitMQ instrada il reject alla DLQ e una nuova consegna apre un nuovo budget. [Riconsegna ed errori](../docs/messaggistica.md#riconsegna-ed-errori)
 
-L'idempotenza del worker su `message_id` resta un esercizio facoltativo. Una scrittura persistente permetterebbe di mostrare come registrare l'identificativo nella stessa transazione della modifica. [Decisione e motivazione](stato.md#decisioni-prese)
-
-Il passo 7 riusa gli eventi strutturati di `logging`.
+Il passo 7 riusa gli eventi strutturati di `logging`. L'adozione di `structlog` e l'idempotenza del worker basata su `message_id` sono fuori roadmap. [Decisioni e motivazioni](stato.md#decisioni-prese)
 
 ## Esperimenti del percorso
 
@@ -99,3 +101,4 @@ La [guida agli esperimenti](../docs/esperimenti.md) raccoglie le prove eseguibil
 - **Passo 5, disponibile nella guida:** ripetere un codice prima e dopo la scadenza, seguire gli span Redis e HTTP e verificare il recupero da un guasto Redis.
 - **Passo 6, disponibile nella guida** — Osservare recupero, esaurimento del budget, DLQ e riconsegna dopo l'interruzione del worker. Con cache attiva, seguire gli span Redis e HTTP sotto i singoli tentativi.
 - **Passo 7, disponibile nella guida** — Trovare un log di errore in Grafana e aprire la trace corrispondente.
+- **Passo 9** — Confrontare le attese di due batch a parità di concorrenza. [Esperimento in Grafana](../docs/esperimenti.md#confrontare-le-attese-in-grafana)

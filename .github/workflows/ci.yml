@@ -128,7 +128,7 @@ jobs:
       - name: Costruisci l'immagine e avvia il laboratorio
         run: docker compose up --build -d --wait --wait-timeout 180
 
-      - name: Segui una richiesta fino a Grafana e Jaeger
+      - name: Verifica log, trace e metriche di una richiesta
         run: uv run --locked python -u scripts/verify_smoke.py
 
       - name: Stato e log dei container in caso di errore

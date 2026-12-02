@@ -4,7 +4,7 @@ Progetto didattico in Python per seguire una richiesta tra servizi e comprendern
 
 ## Stato attuale
 
-Il laboratorio segue un batch da HTTP a RabbitMQ e al worker, con trace distribuite, cache Redis e gestione dei guasti. I **passi da 0 a 8** sono completati. Il passo 8 ha superato i collaudi Compose da checkout pulito, tutti e tre i job di GitHub Actions e la verifica nel browser da Grafana a Jaeger.
+Il laboratorio segue un batch da HTTP a RabbitMQ e al worker, con trace distribuite, cache Redis e gestione dei guasti. Il **passo 9** aggiunge le metriche del worker con Prometheus, dopo il collaudo del percorso su log e trace al passo 8.
 
 ```mermaid
 flowchart LR
@@ -23,8 +23,9 @@ flowchart LR
 - Il worker riprova i guasti HTTP transitori fino a tre tentativi per consegna. RabbitMQ instrada i rifiuti terminali alla dead-letter queue.
 - Sono implementati log JSON, persistenza dei messaggi in attesa, riconnessione e arresto controllato.
 - Gli span HTTP, AMQP e Redis mostrano quali dipendenze usa ogni messaggio. Elasticsearch conserva i log applicativi e le trace di Jaeger. Da un errore in Grafana Explore si può aprire la trace corrispondente in Jaeger.
+- Prometheus raccoglie durate, esiti e retry del worker. Il dashboard Grafana mostra media, p95 e percentuale di rifiuto.
 - Sono disponibili test unitari, test di integrazione, lint e un collaudo dei container.
-- Il [workflow CI](dev/sviluppo.md#ci-su-github) definisce test, controlli di qualità, build e una prova Compose che segue una richiesta fino a Grafana e Jaeger.
+- Il workflow CI esegue test, controlli di qualità, build e una prova Compose che verifica log, trace e metriche di una richiesta riuscita. [Workflow CI](dev/sviluppo.md#ci-su-github)
 
 Gli [esperimenti](docs/esperimenti.md) mostrano attese, concorrenza, cache, retry, riconsegna e correlazione tra log e trace. Gli esiti dei collaudi sono in [dev/stato.md](dev/stato.md).
 
@@ -36,7 +37,7 @@ Con Docker e Docker Compose disponibili, dalla radice del repository:
 docker compose up --build -d
 ```
 
-Attendere l'avvio dei servizi e inviare `{"codes":["ABC123"]}` a `POST /checks` dall'[interfaccia dell'API](http://localhost:8000/docs). Usare [Grafana Explore](http://localhost:3000/explore) per cercare i log e [Jaeger](http://localhost:16686) per leggere la trace. Prerequisiti, configurazione e comandi completi sono in [sviluppo locale](dev/sviluppo.md).
+Attendere l'avvio dei servizi e inviare `{"codes":["ABC123"]}` a `POST /checks` dall'[interfaccia dell'API](http://localhost:8000/docs). Usare [Grafana Explore](http://localhost:3000/explore) per cercare i log e [Jaeger](http://localhost:16686) per leggere la trace. Per visualizzare le durate aggregate, seguire l'[esperimento sulle metriche](docs/esperimenti.md#confrontare-le-attese-in-grafana). Prerequisiti e comandi completi sono in [sviluppo locale](dev/sviluppo.md).
 
 ## Documentazione
 

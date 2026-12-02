@@ -15,6 +15,7 @@ Questo è il riferimento operativo per avanzamento, esiti dei collaudi e decisio
 | 6 — Guasti e riconsegna | Retry con attesa nel worker, policy RabbitMQ per la DLQ e trace per tentativo e consegna |
 | 7 — Log correlati | Log OTLP da API, worker e upstream. Elasticsearch conserva i log e le trace di Jaeger. Verificati il grafico del volume dei log e il clic da Grafana Explore alla trace in Jaeger |
 | 8 — Riproducibilità | Superati i collaudi Compose da checkout pulito, tutti e tre i job su GitHub Actions e il clic Grafana → Jaeger nel browser |
+| 9 — Metriche | Istogrammi di durata e contatori di esiti e retry dal worker a Prometheus, con dashboard Grafana e collaudo Compose esteso |
 
 `process_check` usa la cache oppure consulta upstream. L'ack segue un risultato valido. Una richiesta batch produce rami distinti nella stessa trace e i log JSON riportano gli ID applicativi e di tracing quando disponibili. Prefetch 4 e concorrenza 2 separano consegne senza settlement e handler attivi.
 
@@ -78,13 +79,17 @@ Il workflow aggiunge un job che costruisce l'immagine applicativa, avvia lo stac
 
 I collaudi in container sono passati da checkout pulito. Il 30 novembre 2026 l'utente ha confermato il successo di tutti e tre i job su GitHub Actions. Lo stesso giorno il clic da Grafana Explore ha aperto in Jaeger la trace corrispondente sullo stack del checkout pulito, completando il passo 8. [Esiti della CI](#30-novembre-2026--conferma-della-ci-del-passo-8) · [Collaudo nel browser](#30-novembre-2026--collaudo-nel-browser-del-passo-8) · [Roadmap](progetto.md#piano-di-realizzazione)
 
+## Passo 9 — metriche del worker
+
+Il worker invia via OTLP tre istogrammi e due contatori. Prometheus raccoglie le serie dal Collector e Grafana mostra tempi, esiti e retry su finestre di un minuto. Il job Compose usa la prova breve aggiornata. [Esperimenti in Grafana](../docs/esperimenti.md#confrontare-le-attese-in-grafana) · [Risultati del 2 dicembre](#2-dicembre-2026--esperimenti-sulle-metriche-del-worker) · [Collaudo del passo 9](#30-novembre-2026--collaudo-del-passo-9)
+
 ## Decisioni prese
 
 Il 29 novembre 2026 abbiamo escluso dalla roadmap l'endpoint per recuperare i risultati. Un servizio dedicato riproporrebbe gli esercizi già disponibili su attese in coda, retry e riconsegna.
 
 Il 29 novembre 2026 abbiamo escluso dalla roadmap l'adozione di `structlog`. Il worker raggruppa già gli identificativi che riusa nei log, e il passo 7 copre i log strutturati e la correlazione con le trace. La libreria accorcerebbe alcune chiamate, con un guadagno di leggibilità limitato rispetto al lavoro di integrazione con l'output JSON e l'export OTLP.
 
-Il 30 novembre 2026 abbiamo confermato che l'idempotenza su `message_id` resta un esercizio facoltativo. Il worker esegue una consultazione e una lettura ripetuta durante la riconsegna aiuta a osservare la semantica *at-least-once*. La scelta si potrà rivedere se il worker introdurrà una scrittura persistente da applicare una sola volta per operazione. [Riconsegna ed errori](../docs/messaggistica.md#riconsegna-ed-errori)
+Il 30 novembre 2026 abbiamo escluso dalla roadmap l'idempotenza del worker basata su `message_id`. Il worker esegue una consultazione. Se RabbitMQ riconsegna un messaggio, la consultazione può ripetersi e mostrare la semantica *at-least-once*. [Riconsegna ed errori](../docs/messaggistica.md#riconsegna-ed-errori)
 
 ## Registro dei collaudi applicativi
 
@@ -646,3 +651,38 @@ L'utente ha riportato il successo di tutti e tre i job avviati dal push. [Esecuz
 Avviato uno stack Compose con volumi nuovi e porte dedicate da un clone pulito del commit `14fde93`, privo di `.env`. Superati l'avvio con build e `--wait` e `verify_step7.py`, inclusi il rifiuto in DLQ, la persistenza e la ripresa della telemetria dopo il riavvio del Collector.
 
 In Chrome, Grafana Explore ha mostrato una sola riga `processing_failed` e un evento di livello `warning` nel grafico del volume. **Apri in Jaeger** ha aperto la trace `3b0b664e3e130adfed569b090220d63b`, uguale al `TraceId` del log. Lo span `lab.checks receive` del worker aveva lo stesso `SpanId` del log (`8aa9886025f692a4`), tre figli `process_check` con risposte HTTP `503` e l'evento finale `message_rejected`. Fermato lo stack dedicato con `docker compose stop`, conservando i volumi. [Procedura in Explore](../docs/esperimenti.md#aprire-una-trace-da-un-log-in-grafana)
+
+### 30 novembre 2026 — collaudo del passo 9
+
+Superati **174 test unitari**, **19 test di integrazione**, Ruff, formattazione, pydocstyle Google e validazione Compose. Verificati 253 collegamenti locali e ancore. La build e l'avvio con `--wait` sono riusciti su uno stack dedicato con volumi nuovi e porte dedicate.
+
+La prova breve ha verificato la trace di otto span, il log correlato in Grafana e i delta di un ack e un campione per ciascun istogramma. `verify_step9.py` ha verificato successo immediato, recupero dopo un `503` e rifiuto in DLQ dopo tre `503`. I delta letti tramite Grafana sono due ack, un reject, tre retry pianificati e tre campioni per durata. Gli esiti della CI su GitHub registrati sopra si riferiscono al passo 8.
+
+Verificate via API Grafana le query del dashboard. La finestra che includeva la prova breve e i tre scenari ha mostrato il 25% di rifiuti. Nei batch da 20 con concorrenza 2, passando da prefetch 2 a 4 la latenza media di consegna è scesa da 2,178 s a 1,740 s e l'attesa iniziale media è salita da meno di 1 ms a 434 ms. Con Prometheus fermo, il worker ha prodotto ack e log. Dopo il riavvio sono ripresi lo scrape e le query Grafana.
+
+Nel collaudo della correzione del primo scrape, uno stack Compose con volumi nuovi ha restituito media e p95 per tutte e tre le durate dopo una sola consegna. Sono passati anche `verify_step9.py` con i delta di due ack, un reject e tre retry, 174 test unitari, 19 test di integrazione, Ruff e il controllo delle docstring modificate. [Configurazione e prova breve](sviluppo.md#test-e-collaudo)
+
+### 1 dicembre 2026 — verifica di allineamento della documentazione del passo 9
+
+Confrontati README, guida e procedure con i sorgenti, gli script di collaudo, Compose, il provisioning di Grafana e il workflow CI della copia di lavoro. Precisati il perimetro della prova breve, le condizioni di registrazione delle metriche e i controlli locali del passo 9.
+
+Superati `uv sync --locked`, **174 test unitari**, Ruff, formattazione, pydocstyle Google e build del pacchetto con la cache locale in modalità offline. Validate le configurazioni Compose con porte predefinite e dedicate. Verificati **257 collegamenti locali**, di cui **146 con ancora**, nei 10 file Markdown.
+
+Una seconda esecuzione con accesso al daemon Docker `29.9.2` ha completato la build e l'avvio con `--wait` su `observability-lab-step9-audit-20261201094027`, con porte dedicate e volumi nuovi. Superati **19 test di integrazione** con RabbitMQ e Redis. `verify_smoke.py` ha ritrovato il log dell'ack, la trace di otto span e, dopo una sola consegna, media e p95 per tutte e tre le durate.
+
+`verify_step9.py` ha superato i casi di successo, recupero dopo un `503` e rifiuto in DLQ dopo tre `503`. Grafana ha restituito i delta attesi di due ack, un reject, tre retry e tre osservazioni per durata. Lo stack dedicato è stato fermato conservando i volumi. La conferma dei job su GitHub Actions registrata sopra riguarda il passo 8.
+
+### 2 dicembre 2026 — esperimenti sulle metriche del worker
+
+Avviato lo stack Compose `observability-lab-metriche-demo` con porte dedicate e volumi nuovi. La prova dei tre scenari con upstream ha prodotto 2 ack, 1 reject e 3 retry pianificati. Nella finestra dei soli tre scenari, Grafana ha mostrato il 33,3% di rifiuti. [Procedura del passo 9](sviluppo.md#collaudo-dei-servizi-in-container)
+
+- **Prefetch.** Con concorrenza `2`, i due batch da 20 hanno prodotto 20 ack ciascuno, zero retry e zero reject. Da prefetch `2` a `4`, la latenza media fino al callback è scesa da 2,33 s a 1,93 s, mentre l'attesa iniziale nel worker è salita da 0,17 ms a 468 ms. [Procedura](../docs/esperimenti.md#variare-il-prefetch)
+- **Volume.** Con prefetch `4` e concorrenza `2`, le ondate da 20, 60 e 120 codici hanno prodotto in totale 200 ack, zero retry e zero reject. La latenza media fino al callback è salita a 1,87 s, 6,87 s e 14,43 s, con 16, 56 e 116 messaggi pronti nei picchi osservati in RabbitMQ. L'attesa media nel worker è rimasta tra 457 e 496 ms. [Procedura](../docs/esperimenti.md#aumentare-il-carico-e-distanziare-gli-invii)
+- **Ritmo di invio.** Sullo stesso worker, ognuna delle due prove con tre batch da 20 ha prodotto 60 ack, zero retry e zero reject. Con invii distanziati di sei secondi, la coda si è svuotata prima di ogni batch e il picco di messaggi pronti è sceso da 56 a 16. La latenza media fino al callback è scesa da 6,87 s a 1,82 s. [Procedura](../docs/esperimenti.md#aumentare-il-carico-e-distanziare-gli-invii)
+- **P95.** Con otto ack per scenario e zero retry e reject, portare upstream da 550 a 650 ms ha alzato la durata media fino all'ack da 557,3 a 657,1 ms. Tutti i campioni di entrambe le prove sono finiti nel bucket oltre 500 ms e fino a 750 ms. Grafana ha mostrato 737,5 ms di p95 in entrambe le finestre. [Procedura](../docs/esperimenti.md#osservare-la-stima-del-p95)
+
+Verificati i valori tramite le API di Grafana e Prometheus. Ripristinato upstream a `200` dopo 500 ms e lasciato attivo lo stack dedicato.
+
+### 2 dicembre 2026 — verifica prima del commit del passo 9
+
+Allineate alla configurazione effettiva le istruzioni per consultare le metriche e il perimetro del collaudo CI. Superati **174 test unitari**, Ruff, formattazione, pydocstyle Google, build del pacchetto e validazione Compose con porte predefinite e dedicate. Verificati **267 collegamenti locali**, di cui **156 con ancora**, in 10 file Markdown. I collaudi con container e gli esperimenti sono registrati nelle voci precedenti.

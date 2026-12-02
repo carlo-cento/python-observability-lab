@@ -1,0 +1,277 @@
+{
+  "uid": "lab-worker-metrics",
+  "title": "Metriche del worker",
+  "tags": [
+    "laboratorio"
+  ],
+  "editable": false,
+  "schemaVersion": 41,
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "refresh": "5s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Latenza di consegna",
+      "description": "Dall’invio al callback AMQP, inclusi rete e broker.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "lab-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lab-prometheus"
+          },
+          "expr": "sum(rate(lab_worker_delivery_latency_seconds_sum[1m])) / (sum(rate(lab_worker_delivery_latency_seconds_count[1m])) > 0)",
+          "legendFormat": "Media",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lab-prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(lab_worker_delivery_latency_seconds_bucket[1m])))",
+          "legendFormat": "p95",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Attesa iniziale nel worker",
+      "description": "Dal callback all’inizio del primo handler, inclusa la validazione.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "lab-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lab-prometheus"
+          },
+          "expr": "sum(rate(lab_worker_initial_wait_seconds_sum[1m])) / (sum(rate(lab_worker_initial_wait_seconds_count[1m])) > 0)",
+          "legendFormat": "Media",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lab-prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(lab_worker_initial_wait_seconds_bucket[1m])))",
+          "legendFormat": "p95",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Durata della consegna nel worker",
+      "description": "Dal callback al completamento di ack o reject, inclusi i retry.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "lab-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lab-prometheus"
+          },
+          "expr": "sum(rate(lab_worker_settlement_duration_seconds_sum[1m])) / (sum(rate(lab_worker_settlement_duration_seconds_count[1m])) > 0)",
+          "legendFormat": "Media",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lab-prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(lab_worker_settlement_duration_seconds_bucket[1m])))",
+          "legendFormat": "p95",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Esiti e retry al minuto",
+      "description": "Ack e reject contano le chiamate AMQP riuscite, mentre i retry contano le attese pianificate.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "lab-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lab-prometheus"
+          },
+          "expr": "60 * sum(rate(lab_worker_deliveries_total{outcome=\"ack\"}[1m]))",
+          "legendFormat": "Ack",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lab-prometheus"
+          },
+          "expr": "60 * sum(rate(lab_worker_deliveries_total{outcome=\"reject\"}[1m]))",
+          "legendFormat": "Reject",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lab-prometheus"
+          },
+          "expr": "60 * sum(rate(lab_worker_retries_scheduled_total[1m]))",
+          "legendFormat": "Retry pianificati",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Percentuale di rifiuto",
+      "description": "Quota di reject sugli esiti registrati nella finestra di un minuto.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "lab-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lab-prometheus"
+          },
+          "expr": "100 * sum(rate(lab_worker_deliveries_total{outcome=\"reject\"}[1m])) / (sum(rate(lab_worker_deliveries_total[1m])) > 0)",
+          "legendFormat": "Rifiuti",
+          "refId": "A"
+        }
+      ]
+    }
+  ]
+}

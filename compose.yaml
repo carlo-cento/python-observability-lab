@@ -119,6 +119,24 @@ services:
         condition: service_completed_successfully
     restart: "no"
 
+  prometheus:
+    image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --enable-feature=created-timestamp-zero-ingestion
+    ports:
+      - "127.0.0.1:${LAB_PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./config/prometheus.yaml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: "no"
+
   grafana:
     image: grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101
     environment:
@@ -129,6 +147,8 @@ services:
       - "127.0.0.1:${LAB_GRAFANA_PORT:-3000}:3000"
     volumes:
       - ./config/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./config/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./config/grafana/dashboard-files:/var/lib/grafana/dashboards:ro
     depends_on:
       elasticsearch-init:
         condition: service_completed_successfully
@@ -189,8 +209,10 @@ services:
   worker:
     <<: *application
     command: ["python", "-m", "observability_lab.worker"]
+    stop_grace_period: 25s
     environment:
       <<: [*application-environment, *telemetry-environment]
+      LAB_OTLP_METRICS_ENDPOINT: "http://otel-collector:4318/v1/metrics"
       LAB_UPSTREAM_BASE_URL: "http://upstream:8000"
       LAB_UPSTREAM_TIMEOUT: ${LAB_UPSTREAM_TIMEOUT:-2}
       LAB_REDIS_URL: "redis://redis:6379/0"
@@ -228,3 +250,4 @@ services:
 volumes:
   rabbitmq-data:
   elasticsearch-data:
+  prometheus-data:

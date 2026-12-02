@@ -4,7 +4,7 @@
 
 Definizioni dei termini introdotti nella guida e nei documenti di sviluppo, raccolte per argomento. I nomi inglesi e gli identificativi del codice permettono di ritrovare una voce anche con la ricerca nella pagina.
 
-Il sistema attuale comprende i **passi 0–7**. Il [piano](../dev/progetto.md) descrive anche gli esercizi facoltativi e lo [stato dello sviluppo](../dev/stato.md) riporta l'avanzamento.
+Il sistema attuale comprende i **passi 0–9**. Il [piano](../dev/progetto.md) descrive il percorso e lo [stato dello sviluppo](../dev/stato.md) riporta i collaudi.
 
 ## Indice per argomento
 
@@ -186,7 +186,7 @@ Nuova consegna di un messaggio, per esempio dopo la perdita di una connessione p
 
 *At-least-once* indica una semantica in cui la consegna può ripetersi fino al settlement. Il lavoro può essere eseguito più volte se il worker si interrompe mentre la consegna è ancora aperta.
 
-### Idempotenza — esercizio facoltativo
+### Idempotenza
 
 Proprietà per cui ripetere un'operazione mantiene lo stesso effetto applicativo di una singola esecuzione. Una riconsegna conserva il `message_id` e può ripetere la lettura. Una nuova richiesta HTTP genera nuovi ID. La cache per codice riusa risultati finché sono validi. [Decisione sul laboratorio](../dev/stato.md#decisioni-prese)
 
@@ -336,7 +336,7 @@ OpenTelemetry fornisce API e componenti per produrre e trasportare telemetria. L
 
 ### Exporter e OTLP
 
-L'exporter invia la telemetria a una destinazione. OTLP, OpenTelemetry Protocol, trasporta trace e log dai servizi al Collector. Il laboratorio usa protobuf su HTTP, con endpoint `/v1/traces` e `/v1/logs` per i due exporter Python.
+L'exporter invia la telemetria a una destinazione. OTLP, OpenTelemetry Protocol, trasporta trace, log e metriche dai servizi al Collector. Il laboratorio usa protobuf su HTTP, con endpoint `/v1/traces`, `/v1/logs` e `/v1/metrics`.
 
 ### Batch processor e campionamento
 
@@ -344,7 +344,7 @@ L'exporter invia la telemetria a una destinazione. OTLP, OpenTelemetry Protocol,
 
 ### OpenTelemetry Collector
 
-Processo che riceve, elabora e inoltra telemetria. Riceve OTLP HTTP da API, worker e upstream e raggruppa gli eventi. Inoltra le trace a Jaeger e i log a Elasticsearch.
+Processo che riceve, elabora e inoltra telemetria. Inoltra le trace a Jaeger, invia i log a Elasticsearch ed espone le metriche del worker per Prometheus.
 
 ### Jaeger ed Elasticsearch
 
@@ -354,9 +354,9 @@ Jaeger raccoglie e mostra le trace. Elasticsearch rende ricercabili i log e forn
 
 Grafana Explore permette di formulare query e ispezionare i record. Un data link usa il valore di un campo nel record per costruire un indirizzo. Il link del laboratorio ricava dal campo `TraceId` l'indirizzo della trace in Jaeger.
 
-### Metriche e Prometheus — eventuali, dopo il percorso principale
+### Metriche e Prometheus
 
-Le metriche sono misure numeriche osservate nel tempo, come conteggi e durate aggregate. Prometheus è uno strumento per raccoglierle e interrogarle. Il loro inserimento è facoltativo e successivo al percorso su log e trace.
+Le metriche sono misure numeriche osservate nel tempo. Un contatore accumula eventi come gli ack. Un istogramma raggruppa le osservazioni, per esempio le durate, in intervalli chiamati *bucket*. Il p95 stima il valore entro cui ricade il 95% delle osservazioni. Prometheus legge periodicamente le metriche dal Collector, operazione chiamata *scrape*, e le rende interrogabili con PromQL. [Metriche del worker](architettura.md#metriche-del-worker)
 
 ## Cache
 

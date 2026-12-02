@@ -2,7 +2,7 @@
 
 [Indice della guida](README.md) · [Architettura](architettura.md) · [Messaggistica](messaggistica.md) · [Glossario](glossario.md)
 
-Queste prove aiutano a osservare il comportamento dei passi 1–7. Eseguire i comandi dalla radice del repository dopo l'avvio dei servizi. Usare un laboratorio senza altre richieste in corso e partire dalla coda vuota per le prove di persistenza. Per gli esperimenti generali usare lo scenario HTTP di successo predefinito. [Avvio dei servizi](../dev/sviluppo.md#avvio-dei-servizi)
+Queste prove seguono il percorso dalla pubblicazione AMQP alle metriche del worker. Eseguire i comandi dalla radice del repository dopo l'avvio dei servizi. Usare un laboratorio senza altre richieste in corso e partire dalla coda vuota per le prove di persistenza. Per gli esperimenti generali usare lo scenario HTTP di successo predefinito. [Avvio dei servizi](../dev/sviluppo.md#avvio-dei-servizi)
 
 La console RabbitMQ è disponibile con i valori predefiniti su [localhost:15672](http://localhost:15672), con credenziali locali `lab` / `lab`. Gli indirizzi e le credenziali negli esempi di questa pagina usano i default: se sono stati modificati, adeguarli secondo la [configurazione](../dev/sviluppo.md#configurazione). Osservare la coda `lab.checks.worker` senza usare la funzione di consumo della console.
 
@@ -303,8 +303,34 @@ code.keyword:"2026-01-02" OR code.keyword:"ABC123"
 
 Entrambi i codici devono essere ricercabili. Con il mapping dinamico, il primo valore potrebbe essere interpretato come una data e il successivo codice alfanumerico potrebbe causare il rifiuto del log. Il template del laboratorio dichiara `code` come testo e fornisce `code.keyword` per la ricerca esatta. **Logs volume** usa `SeverityText`, definito come `keyword` nell'indice nuovo, per contare i log per livello. [Mapping e indici esistenti](../dev/sviluppo.md#avvio-dei-servizi)
 
+## Confrontare le attese in Grafana
+
+Usare uno [stack dedicato](../dev/sviluppo.md#avvio-di-uno-stack-dedicato) con un solo worker e upstream nello scenario predefinito (`200` dopo 500 ms). Partire dalla coda di lavoro vuota e usare codici distinti e nuovi a ogni invio, così ogni consegna consulta upstream. Tenere separata la [prova del passo 9 con i `503` simulati](../dev/sviluppo.md#collaudo-dei-servizi-in-container).
+
+In Grafana, aprire **Dashboards** e cercare **Metriche del worker**. Annotare l'ora di invio. Ogni punto dei pannelli delle durate mostra media o p95 su una finestra mobile di un minuto. Dopo ogni prova attendere che le misure arrivino in Prometheus tramite l'export OTLP e lo scrape. Lasciare trascorrere almeno un minuto dall'ultimo incremento visibile degli ack prima della prova successiva, così ogni finestra include una sola prova. Per seguire una singola consegna, usare i log o la trace. [Definizioni delle metriche](architettura.md#metriche-del-worker) · [Risultati degli esperimenti](../dev/stato.md#2-dicembre-2026--esperimenti-sulle-metriche-del-worker)
+
+### Variare il prefetch
+
+1. Impostare `LAB_WORKER_PREFETCH=2` e `LAB_WORKER_CONCURRENCY=2`, poi ricreare il worker. Prima del batch attendere che Prometheus mostri le serie a zero di `lab_worker_deliveries_total` per la nuova istanza, identificata dalla label `exported_instance`. [Configurazione del worker](../dev/sviluppo.md#configurazione)
+2. Inviare un batch da 20 codici. Dopo gli ack, osservare i pannelli **Latenza di consegna**, **Attesa iniziale nel worker** e **Durata della consegna nel worker**.
+3. Ripetere con prefetch `4`, concorrenza `2` e codici nuovi. Confrontare le finestre intorno ai due batch usando gli orari annotati. Ripristinare gli override del worker al termine.
+
+Con prefetch `2`, gran parte dell'attesa accumulata precede il callback. Con prefetch `4`, alcune consegne arrivano prima al worker e attendono uno slot, quindi aumenta l'attesa iniziale. La latenza di consegna include anche il trasporto.
+
+### Aumentare il carico e distanziare gli invii
+
+Tenere prefetch a `4` e concorrenza a `2`. Per confrontare il volume, inviare prima un batch, poi tre batch di fila e infine sei batch di fila, sempre da 20 codici e in finestre separate. Verificare che gli ack aumentino rispettivamente di 20, 60 e 120, con delta di retry e reject pari a zero. Confrontare i pannelli **Latenza di consegna** e **Attesa iniziale nel worker** con il numero di messaggi pronti per la consegna nella console RabbitMQ. Con il worker saturo, il carico aggiuntivo si accumula principalmente prima del callback.
+
+Per isolare l'effetto del ritmo di invio, confrontare tre batch da 20 inviati di fila con tre batch da 20 inviati a sei secondi di distanza. Controllare se la coda si svuota prima di ciascun invio distanziato. Confrontare la latenza fino al callback e il tasso di ack nelle due finestre. Anche con lo stesso numero di ack, l'attesa nel broker può cambiare molto.
+
+### Osservare la stima del p95
+
+Con la coda vuota e upstream impostato a `200` con zero guasti iniziali, portare `LAB_UPSTREAM_DELAY_MS` a `550` e ricreare solo upstream. Inviare otto codici nuovi uno alla volta, aspettando l'ack prima di ogni nuovo invio. Ripetere a `650` ms in una finestra separata e ripristinare il ritardo iniziale. [Configurazione dello scenario HTTP](../dev/sviluppo.md#scenario-http-di-upstream)
+
+Nel pannello **Durata della consegna nel worker**, confrontare media e p95. Prima e dopo ogni serie, leggere `lab_worker_settlement_duration_seconds_bucket` con `le="0.5"` e `le="0.75"` per il worker della prova. Questi contatori sono cumulativi. Un incremento di zero per il primo e di otto per il secondo indica che tutte le nuove durate ricadono nell'intervallo oltre 500 ms e fino a 750 ms. La media usa la somma delle durate. Quando tutti i campioni della finestra sono in quel bucket, l'interpolazione lineare del p95 restituisce `500 + 0,95 × (750 − 500) = 737,5 ms`.
+
 ## Prove disponibili e passi successivi
 
-Per partire da un nuovo checkout, seguire il [collaudo da checkout pulito](../dev/sviluppo.md#collaudo-da-checkout-pulito). La prova breve verifica via API Grafana e Jaeger un singolo ack. I sette collaudi dei container coprono anche persistenza, riconnessione, shutdown, trace, concorrenza, cache e guasti. [Comandi e prerequisiti](../dev/sviluppo.md#collaudo-dei-servizi-in-container)
+Per partire da un nuovo checkout, seguire il [collaudo da checkout pulito](../dev/sviluppo.md#collaudo-da-checkout-pulito). La prova breve verifica la trace, il log e le metriche prodotti da un singolo ack. I collaudi dei container coprono anche persistenza, riconnessione, shutdown, concorrenza, cache e guasti. [Comandi e prerequisiti](../dev/sviluppo.md#collaudo-dei-servizi-in-container)
 
 Dopo i collaudi, usare la query del passo 7 per [aprire la trace da Grafana](#aprire-una-trace-da-un-log-in-grafana) e ripetere le varianti manuali. Eseguire la [prova del mapping](#cercare-codici-con-formati-diversi) su un progetto separato con un volume Elasticsearch nuovo. Per [bloccare l'event loop](#bloccare-temporaneamente-levent-loop), usare il checkout dedicato e ripristinare codice e TTL prima di passare agli altri esperimenti.

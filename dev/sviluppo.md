@@ -59,7 +59,7 @@ Su un nuovo checkout o dopo un cambio di macchina, seguire questa sequenza per v
 
 ## Avvio dei servizi
 
-API, worker, upstream, RabbitMQ, Redis, Collector, Jaeger, Elasticsearch e Grafana girano in container separati. API, worker, upstream e l'inizializzatore `rabbitmq-init` usano la stessa immagine Python. `uv` serve localmente per test, lint e build. Per Elasticsearch su Docker Desktop, verificare che Docker disponga di almeno 4 GB di memoria. Se Elasticsearch segnala un `vm.max_map_count` insufficiente, seguire le istruzioni per Docker Desktop e WSL 2. [Prerequisiti Elasticsearch](https://www.elastic.co/guide/en/elasticsearch/reference/8.19/docker.html)
+API, worker, upstream, RabbitMQ, Redis, Collector, Jaeger, Elasticsearch, Prometheus e Grafana girano in container separati. API, worker, upstream e l'inizializzatore `rabbitmq-init` usano la stessa immagine Python. `uv` serve localmente per test, lint e build. Per Elasticsearch su Docker Desktop, verificare che Docker disponga di almeno 4 GB di memoria. Se Elasticsearch segnala un `vm.max_map_count` insufficiente, seguire le istruzioni per Docker Desktop e WSL 2. [Prerequisiti Elasticsearch](https://www.elastic.co/guide/en/elasticsearch/reference/8.19/docker.html)
 
 Su Windows, eseguire il worker nel container Linux. L'avvio diretto registra `SIGINT` e `SIGTERM` con `loop.add_signal_handler`, che nell'event loop di Windows solleva `NotImplementedError`.
 
@@ -83,12 +83,12 @@ Se il log riporta `Policy DLQ inattiva`, controllare nella console RabbitMQ la p
 Se Redis è indisponibile all'avvio, selezionare i servizi applicativi e Grafana con il Collector. Compose include automaticamente RabbitMQ, `rabbitmq-init`, upstream, Jaeger ed Elasticsearch.
 
 ```sh
-docker compose up -d --build api worker otel-collector grafana
+docker compose up -d --build api worker otel-collector prometheus grafana
 ```
 
 Con Redis fermo, il worker consulta upstream via HTTP. Dopo aver risolto il problema, avviare Redis con `docker compose up -d redis`. Il worker riprende a popolare e leggere la cache durante le consegne successive.
 
-Se i servizi di telemetria sono indisponibili, `docker compose up -d --build api worker redis` avvia il flusso applicativo. Gli eventi rimangono consultabili con `docker compose logs`. Per riprendere la raccolta centralizzata avviare `docker compose up -d otel-collector grafana`.
+Se i servizi di telemetria sono indisponibili, `docker compose up -d --build api worker redis` avvia il flusso applicativo. Gli eventi rimangono consultabili con `docker compose logs`. Per riprendere la raccolta centralizzata avviare `docker compose up -d otel-collector prometheus grafana`.
 
 | Accesso con i valori predefiniti | Indirizzo |
 |---|---|
@@ -101,8 +101,9 @@ Se i servizi di telemetria sono indisponibili, `docker compose up -d --build api
 | Redis nel worker Compose | `redis:6379` |
 | Jaeger UI | [localhost:16686](http://localhost:16686) |
 | Grafana Explore | [localhost:3000/explore](http://localhost:3000/explore), accesso locale anonimo |
+| Prometheus | [localhost:9090](http://localhost:9090) |
 | API Elasticsearch | `127.0.0.1:9200` |
-| OTLP HTTP sul computer | `127.0.0.1:4318/v1/traces` e `127.0.0.1:4318/v1/logs` |
+| OTLP HTTP sul computer | `127.0.0.1:4318` con percorsi `/v1/traces`, `/v1/logs` e `/v1/metrics` |
 
 Le porte sono pubblicate solo su localhost. Nei container `localhost` indica il container stesso; il worker non espone una porta HTTP. Per inviare una richiesta e seguirla fino all'ack, usare gli [esperimenti guidati](../docs/esperimenti.md).
 
@@ -134,9 +135,11 @@ Anche upstream usa gli endpoint OTLP interni. Il worker riceve l'indirizzo `http
 | `LAB_BROKER_MANAGEMENT_URL` | `http://127.0.0.1:<LAB_MANAGEMENT_PORT>` | Base URL per l'inizializzatore della DLQ e i test. Compose usa `http://rabbitmq:15672` |
 | `LAB_OTLP_TRACES_ENDPOINT` locale | `http://127.0.0.1:4318/v1/traces` | URL HTTP completo dell'exporter; Compose usa `http://otel-collector:4318/v1/traces` |
 | `LAB_OTLP_LOGS_ENDPOINT` locale | Assente | URL HTTP completo, per esempio `http://127.0.0.1:4318/v1/logs`. Compose usa `http://otel-collector:4318/v1/logs` |
+| `LAB_OTLP_METRICS_ENDPOINT` per il worker locale | Assente | URL HTTP completo, per esempio `http://127.0.0.1:4318/v1/metrics`. Compose usa `http://otel-collector:4318/v1/metrics` |
 | `LAB_OTLP_HTTP_PORT` | `4318` | Porta OTLP pubblicata dal Collector sul computer |
 | `LAB_JAEGER_PORT` | `16686` | Porta della UI e dell'API Jaeger, usata anche nel link di Grafana |
 | `LAB_GRAFANA_PORT` | `3000` | Porta di Grafana sul computer |
+| `LAB_PROMETHEUS_PORT` | `9090` | Porta di Prometheus sul computer |
 | `LAB_ELASTICSEARCH_PORT` | `9200` | Porta dell'API Elasticsearch sul computer |
 | `LAB_UPSTREAM_BASE_URL` locale | `http://127.0.0.1:8001` | Indirizzo di upstream; Compose usa `http://upstream:8000` |
 | `LAB_UPSTREAM_TIMEOUT` | `2` s | Timeout positivo e finito per ciascuna fase HTTP del worker |
@@ -154,9 +157,9 @@ Se si cambiano porta AMQP o credenziali, aggiornare anche l'URL dei test locali.
 
 Nei processi locali si possono impostare exchange, coda e routing key con `LAB_EXCHANGE_NAME`, `LAB_QUEUE_NAME` e `LAB_ROUTING_KEY`. Per personalizzare la topologia dei container dichiararle nell'ambiente condiviso di API, worker e `rabbitmq-init` in `compose.yaml`. Con processi Python locali, preparare la DLQ con `uv run --locked python -m observability_lab.broker_setup`. Il comando usa credenziali e virtual host di `LAB_AMQP_URL`, con un utente abilitato a dichiarare policy tramite l'API di gestione. [Topologia AMQP](../docs/messaggistica.md#topologia-e-contenuto-amqp)
 
-Compose concede 20 secondi ad API, worker e upstream per l'arresto, 30 a RabbitMQ ed Elasticsearch. Il processo attende fino a cinque secondi per il drenaggio del provider delle trace e poi fino a cinque secondi per quello dei log. Alla scadenza si registra `tracing_shutdown_timeout` o `logging_shutdown_timeout` e il processo può uscire. Se si aumentano i timeout, adeguare anche `stop_grace_period`. I processi Python ricevono direttamente SIGTERM.
+Compose concede 20 secondi ad API e upstream, 25 al worker e 30 a RabbitMQ ed Elasticsearch. Dopo il drenaggio delle consegne, il worker attende fino a cinque secondi per provider, nell'ordine metriche, trace e log. Se lo shutdown di un provider supera il limite, il processo registra il relativo evento `metrics_shutdown_timeout`, `tracing_shutdown_timeout` o `logging_shutdown_timeout` e prosegue. Se si aumentano i timeout, adeguare anche `stop_grace_period`. I processi Python ricevono direttamente SIGTERM.
 
-L'export OTLP usa HTTP/protobuf, con una coda di 256 elementi per segnale, invio ogni secondo e timeout HTTP di due secondi. Collector indisponibile comporta possibile perdita della telemetria accodata. Pubblicazione, consumo e log JSON su stdout proseguono.
+L'export OTLP usa HTTP/protobuf, invio ogni secondo e timeout HTTP di due secondi. Trace e log usano code da 256 elementi per segnale. Per le metriche il worker invia aggregati cumulativi. Prometheus `3.16.0` interroga il Collector ogni cinque secondi e conserva i campioni per sette giorni in `prometheus-data`. Lo scrape usa `PrometheusProto` e Compose abilita `created-timestamp-zero-ingestion` per acquisire il punto a zero all'inizio delle nuove serie. Se il Collector è indisponibile, pubblicazione, consumo e log JSON su stdout proseguono. [Configurazione Prometheus](../config/prometheus.yaml) · [Servizio Compose](../compose.yaml)
 
 Le versioni fissate sono OpenTelemetry API/SDK/exporter HTTP `1.45.1`, instrumentazioni FastAPI, HTTPX e aio-pika `0.66b1`, `httpx 0.28.1`, Collector Contrib `0.165.0`, Jaeger `2.23.0`, Elasticsearch `8.19.26` e Grafana OSS `13.3.2`. Aggiornare SDK e instrumentazioni insieme alle convenzioni compatibili. Elasticsearch gira in modalità single-node con sicurezza disattivata nel laboratorio locale. Grafana usa la sorgente `Log del laboratorio` per Explore. [Collector](../config/otel-collector.yaml) · [Jaeger](../config/jaeger.yaml) · [Datasource](../config/grafana/datasources/logs.yaml)
 
@@ -211,6 +214,8 @@ Le prove della cache verificano hit, miss e valori invalidi, timeout e guasti de
 
 Le prove del logging verificano campi e contesto dei record OTLP con un exporter di test, attribuzione degli eventi a due servizi nello stesso processo, una sola riga JSON per evento e ripristino degli handler stdout. Un sottoprocesso verifica il budget di arresto con export dei log bloccato.
 
+Le prove delle metriche usano un reader OpenTelemetry in memoria. Controllano durate, bucket e contatori per successo, recupero e rifiuto terminale. Verificano anche timestamp inutilizzabili, cancellazione, settlement incerto ed export disattivato in assenza di endpoint. [Test delle metriche](../tests/test_metrics.py)
+
 Il [test del pacchetto](../tests/test_package.py) verifica che `observability_lab` sia importabile e che siano presenti i metadati della distribuzione installata. La struttura `src/` e la modalità `importlib` di pytest richiedono l'installazione del pacchetto senza aggiungere `src/` a `PYTHONPATH`. La build produce wheel e archivio sorgente in `dist/`. Ambienti, cache e artefatti generati sono esclusi da Git tramite [.gitignore](../.gitignore); il lockfile va versionato.
 
 ### CI su GitHub
@@ -221,13 +226,13 @@ Il workflow [ci.yml](../.github/workflows/ci.yml) esegue tre job indipendenti su
 |---|---|
 | `Test unitari e qualità` | Ruff, formattazione, docstring, test predefiniti e build di wheel e archivio sorgente |
 | `Integrazione RabbitMQ e Redis` | Validazione Compose, avvio di broker e Redis con attesa degli healthcheck e test `integration` |
-| `Collaudo Compose` | Build dell'immagine applicativa, avvio completo e prova di una richiesta fino al log di ack in Grafana e alla trace in Jaeger |
+| `Collaudo Compose` | Build dell'immagine applicativa, avvio completo e verifica di log, trace e metriche di una richiesta riuscita |
 
 Tutti installano `uv 0.13.7`, Python dalla `.python-version` e le dipendenze con `uv sync --locked`. Le action sono fissate a commit con la versione indicata nel commento. Il token ha solo `contents: read`, la cache uv è separata per job e le esecuzioni superate da nuovi commit vengono annullate. [Guida ufficiale uv per GitHub Actions](https://docs.astral.sh/uv/guides/integration/github/)
 
 Il broker e Redis riusano immagini e healthcheck di [compose.yaml](../compose.yaml). In caso di errore il job mostra i log di entrambe le dipendenze. Al termine rimuove container, rete e volume del runner temporaneo. In locale conservare il volume RabbitMQ come descritto nelle [procedure di arresto](#arresto-e-modifiche-al-codice).
 
-Il job Compose prepara `vm.max_map_count` per Elasticsearch sul runner, usa un nome di progetto per esecuzione e mostra stato e log dei servizi in caso di errore. Rimuove poi i container, la rete, i volumi e il tag dell'immagine applicativa del proprio progetto temporaneo. Gli script `verify_step1.py`–`verify_step7.py` e le prove nel browser fanno parte del collaudo locale. [Esiti della CI del passo 8](stato.md#30-novembre-2026--conferma-della-ci-del-passo-8)
+Il job Compose prepara `vm.max_map_count` per Elasticsearch sul runner, usa un nome di progetto per esecuzione e mostra stato e log dei servizi in caso di errore. Rimuove poi i container, la rete, i volumi e il tag dell'immagine applicativa del proprio progetto temporaneo. Gli script dei singoli passi, incluso `verify_step9.py`, e le prove nel browser fanno parte del collaudo locale. [Esiti della CI del passo 8](stato.md#30-novembre-2026--conferma-della-ci-del-passo-8) · [Collaudo da checkout pulito](#collaudo-da-checkout-pulito)
 
 ### Integrazione con RabbitMQ e Redis
 
@@ -248,7 +253,7 @@ La prova di riconsegna attende il messaggio con un consumer e timeout di cinque 
 
 Usare un checkout appena ottenuto, senza `.env`, e una nuova shell priva di override del laboratorio. Con Docker avviato, verificare che le [porte predefinite](#avvio-dei-servizi) siano libere. Se sono occupate, prendere dall'[esempio con porte dedicate](#avvio-di-uno-stack-dedicato) le variabili delle porte e gli URL dei test di integrazione. Eseguire poi i comandi di collaudo qui sotto.
 
-Nella stessa shell scegliere per `COMPOSE_PROJECT_NAME` un nome mai usato per il laboratorio, anche quando si usano porte dedicate. Per esempio, da PowerShell usare `$env:COMPOSE_PROJECT_NAME = 'observability-lab-step8'` o, da shell POSIX, `export COMPOSE_PROJECT_NAME=observability-lab-step8`. Il nome isola container, rete, volumi e il tag dell'immagine applicativa. Cambiarlo per ripetere una prova che richiede volumi nuovi.
+Nella stessa shell scegliere per `COMPOSE_PROJECT_NAME` un nome mai usato per il laboratorio, anche quando si usano porte dedicate. Per esempio, da PowerShell usare `$env:COMPOSE_PROJECT_NAME = 'observability-lab-step9'` o, da shell POSIX, `export COMPOSE_PROJECT_NAME=observability-lab-step9`. Il nome isola container, rete, volumi e il tag dell'immagine applicativa. Cambiarlo per ripetere una prova che richiede volumi nuovi.
 
 ```sh
 uv sync --locked
@@ -258,13 +263,14 @@ uv run --locked pytest -m integration
 uv run --locked python -u scripts/verify_smoke.py
 ```
 
-Lo script [verify_smoke.py](../scripts/verify_smoke.py) invia un codice nuovo, attende l'ack e verifica una trace di otto span, con miss Redis, chiamata HTTP e scrittura in cache. Incrocia il log `message_acked` di Elasticsearch con lo span consumer e verifica via API Grafana la riga `INFO`, il conteggio per livello e l'URL Jaeger. L'output include l'ID del messaggio, la query Grafana e l'URL Jaeger. Eseguirlo con upstream nello scenario di successo, Redis disponibile, TTL positivo, propagazione predefinita e coda di lavoro vuota.
+Lo script [verify_smoke.py](../scripts/verify_smoke.py) invia un codice nuovo, attende l'ack e verifica una trace di otto span con miss Redis, chiamata HTTP e scrittura in cache. Incrocia il log `message_acked` con lo span consumer e verifica via Grafana la riga `INFO`, il conteggio per livello e l'URL Jaeger. Controlla il target Prometheus, l'incremento di un ack e di una misura per istogramma, poi esegue le sei query di media e p95 caricate da Grafana. Su uno stack nuovo quella consegna è sufficiente per ottenere un valore da ciascuna query. Eseguire la prova con upstream nello scenario di successo, Redis disponibile, TTL positivo, propagazione predefinita e coda di lavoro vuota.
 
-Proseguire con i sette collaudi qui sotto e con gli [esperimenti guidati](../docs/esperimenti.md#prove-disponibili-e-passi-successivi). Eseguire un collaudo alla volta, senza richieste concorrenti. In caso di errore, fermare la sequenza e raccogliere `docker compose ps --all` e `docker compose logs --no-color` dalla stessa shell. Al termine della sequenza e della [verifica del link in Explore](../docs/esperimenti.md#aprire-una-trace-da-un-log-in-grafana), `docker compose stop` ferma il progetto dedicato conservando i dati delle prove.
+Proseguire con i collaudi qui sotto e con gli [esperimenti guidati](../docs/esperimenti.md#prove-disponibili-e-passi-successivi). Eseguire un collaudo alla volta, senza richieste concorrenti. In caso di errore, fermare la sequenza e raccogliere `docker compose ps --all` e `docker compose logs --no-color` dalla stessa shell. Al termine della sequenza e della [verifica del link in Explore](../docs/esperimenti.md#aprire-una-trace-da-un-log-in-grafana), `docker compose stop` ferma il progetto dedicato conservando i dati delle prove.
 
 ### Collaudo dei servizi in container
 
 ```sh
+uv run --locked python -u scripts/verify_step9.py
 uv run --locked python scripts/verify_step1.py
 uv run --locked python -u scripts/verify_step2.py
 uv run --locked python -u scripts/verify_step3.py
@@ -273,6 +279,8 @@ uv run --locked python -u scripts/verify_step5.py
 uv run --locked python -u scripts/verify_step6.py
 uv run --locked python -u scripts/verify_step7.py
 ```
+
+Nella sequenza di collaudo, eseguire `verify_step9.py` dopo la prova breve sullo stesso stack dedicato con volumi nuovi e un solo worker. Con i tre tentativi predefiniti e la coda vuota, lo script prova successo immediato, recupero dopo un `503` e rifiuto dopo tre `503`. Controlla il target di Prometheus e legge tramite Grafana i delta di due ack, un reject, tre retry e tre osservazioni per durata. Ricrea soltanto upstream, ripristina lo scenario iniziale e lascia un messaggio in DLQ. [Script del passo 9](../scripts/verify_step9.py)
 
 Avviare prima lo stack come indicato nel [collaudo da checkout pulito](#collaudo-da-checkout-pulito). Gli script leggono da ambiente e `.env` le porte HTTP e le credenziali della console. Tutti chiamano l'API del laboratorio e quella di gestione di RabbitMQ e cercano la coda `lab.checks.worker` nel virtual host `/`. Quando serve la DLQ, cercano `lab.checks.worker.dlq`. I passi 2–7 consultano Jaeger. Il passo 5 interroga Redis e il passo 7 interroga Elasticsearch e Grafana. I passi 1, 2 e 5 richiedono lo scenario di successo. [Topologia predefinita](../docs/messaggistica.md#topologia-e-contenuto-amqp)
 
@@ -311,11 +319,12 @@ $env:LAB_OTLP_HTTP_PORT = '24318'
 $env:LAB_JAEGER_PORT = '26686'
 $env:LAB_ELASTICSEARCH_PORT = '29200'
 $env:LAB_GRAFANA_PORT = '23000'
+$env:LAB_PROMETHEUS_PORT = '29090'
 $env:LAB_UPSTREAM_TIMEOUT = '2'
 docker compose up --build -d --wait --wait-timeout 180
 ```
 
-Tenere la stessa sessione per Compose e per gli script. Grafana e Jaeger rispondono sulle porte 23000 e 26686 dell'esempio. Per eseguire i test di integrazione con queste porte e le credenziali predefinite, impostare anche gli URL usati dai client locali.
+Tenere la stessa sessione per Compose e per gli script. Grafana, Jaeger e Prometheus rispondono sulle porte 23000, 26686 e 29090 dell'esempio. Per eseguire i test di integrazione con queste porte e le credenziali predefinite, impostare anche gli URL usati dai client locali.
 
 ```powershell
 $env:LAB_AMQP_URL = 'amqp://lab:lab@127.0.0.1:25672/'
@@ -344,7 +353,7 @@ docker compose stop
 docker compose start
 ```
 
-`stop` e `start` conservano i container. `docker compose down` rimuove container e rete conservando i volumi. Un successivo `up` ricrea i container con i dati precedenti. **`docker compose down -v` elimina anche i volumi, incluse code, messaggi, utenti RabbitMQ, log e trace indicizzati.**
+`stop` e `start` conservano i container. `docker compose down` rimuove container e rete conservando i volumi. Un successivo `up` ricrea i container con i dati precedenti. **`docker compose down -v` elimina anche i volumi, incluse code, messaggi, utenti RabbitMQ, log, trace e metriche.**
 
 Il codice è copiato nell'immagine e installato senza modalità editable. Non sono attivi hot reload o mount della `.venv` locale. Dopo una modifica:
 
@@ -352,7 +361,7 @@ Il codice è copiato nell'immagine e installato senza modalità editable. Non so
 docker compose up --build -d
 ```
 
-Dopo una modifica al provisioning del datasource, `docker compose restart grafana` rilegge i file montati.
+Dopo una modifica al provisioning dei datasource o del dashboard, `docker compose restart grafana` rilegge i file montati.
 
 Per applicare correzioni automatiche del lint e formattare il codice:
 
@@ -391,4 +400,5 @@ Le convenzioni per docstring e commenti e le regole di manutenzione dei document
 | Trace assenti | Log del Collector, endpoint completo `/v1/traces`, attesa dei batch e stato di Jaeger |
 | Trace API e worker separate | Header `traceparent` e iniezione mentre è corrente il producer |
 | Log assenti in Grafana | Controllare intervallo temporale, endpoint `/v1/logs`, log del Collector e salute di Elasticsearch |
+| Metriche assenti in Grafana | Controllare `up{job="lab-worker"}` in Prometheus e `LAB_OTLP_METRICS_ENDPOINT` nella configurazione del worker. Dopo un ack, cercare `lab_worker_deliveries_total{outcome="ack"}`. Per calcolare i tassi servono almeno due campioni nella finestra. |
 | Trace assenti dopo un riavvio | Controllare lo stato di Elasticsearch e che Compose abbia rimontato `elasticsearch-data` dello stesso progetto |

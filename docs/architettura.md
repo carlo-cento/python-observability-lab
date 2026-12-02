@@ -4,7 +4,7 @@
 
 ## Servizi e flusso di un batch
 
-API FastAPI, RabbitMQ, worker asincrono, Redis, upstream HTTP, OpenTelemetry Collector, Elasticsearch, Jaeger e Grafana restano avviati. `rabbitmq-init` prepara le code e verifica la policy per i rifiuti terminali. `elasticsearch-init` prepara il mapping dell'indice dei log prima dell'avvio di Collector e Grafana. Entrambi terminano dopo l'inizializzazione. [Configurazione Compose](../compose.yaml)
+API FastAPI, RabbitMQ, worker asincrono, Redis, upstream HTTP, OpenTelemetry Collector, Elasticsearch, Jaeger, Prometheus e Grafana restano avviati. `rabbitmq-init` prepara le code e verifica la policy per i rifiuti terminali. `elasticsearch-init` prepara il mapping dell'indice dei log prima dell'avvio di Collector e Grafana. Entrambi terminano dopo l'inizializzazione. [Configurazione Compose](../compose.yaml)
 
 ```mermaid
 flowchart TB
@@ -23,15 +23,18 @@ flowchart TB
     upstream --> logs
     logs --> console["docker compose logs"]
     api --> collector["OpenTelemetry Collector"]
-    worker --> collector
+    worker -->|"log, trace, metriche"| collector
     upstream --> collector
     collector -->|"trace"| jaeger["Jaeger"]
     collector -->|"log"| elasticsearch[("Elasticsearch")]
     jaeger -->|"trace"| elasticsearch
-    grafana["Grafana Explore"] -->|"ricerca log"| elasticsearch
+    grafana["Grafana"] -->|"ricerca log in Explore"| elasticsearch
     grafana -->|"apri per trace ID"| jaeger
+    prometheus["Prometheus"] -->|"scrape /metrics"| collector
+    grafana -->|"query PromQL"| prometheus
     rabbitmq --> volume[("volume nominato<br/>rabbitmq-data")]
     elasticsearch --> telemetry_data[("volume nominato<br/>elasticsearch-data")]
+    prometheus --> metrics_data[("volume nominato<br/>prometheus-data")]
 ```
 
 L'API accetta da 1 a 20 codici per richiesta e pubblica un messaggio per ogni occorrenza. Tutti condividono il request ID e hanno message ID distinti; ordine e duplicati sono preservati. Il worker limita separatamente consegne senza settlement e handler attivi. Prima dell'ack, usa un risultato valido dalla cache oppure consulta upstream. Il risultato è visibile nei log e nelle trace.
@@ -44,7 +47,7 @@ API, worker, upstream e `rabbitmq-init` usano la stessa immagine Python, con com
 
 API e worker aprono ciascuno una connessione al broker e riusano canale e topologia fino allo shutdown. Nell'API queste risorse vivono nel lifespan di FastAPI; nel worker sono gestite da `run_worker`.
 
-Il worker condivide un `httpx.AsyncClient` e, quando la cache è attiva, un client `redis.asyncio` con il suo pool. Apre le connessioni Redis al primo comando e consulta upstream se la cache è indisponibile. Dopo il drenaggio il worker chiude broker, Redis, HTTP, export delle trace ed export dei log, in quest'ordine. [Avvio mirato dei servizi](../dev/sviluppo.md#avvio-dei-servizi)
+Il worker condivide un `httpx.AsyncClient` e, quando la cache è attiva, un client `redis.asyncio` con il suo pool. Apre le connessioni Redis al primo comando e consulta upstream se la cache è indisponibile. Dopo il drenaggio il worker chiude broker, Redis, HTTP e gli exporter di metriche, trace e log, in quest'ordine. [Avvio mirato dei servizi](../dev/sviluppo.md#avvio-dei-servizi)
 
 Lo stesso ciclo di vita avvia gli exporter OTLP e i thread dei batch processor. L'importazione dei moduli e la costruzione delle app restano inerti. I test delle trace iniettano provider distinti senza sostituire quello globale.
 
@@ -81,13 +84,29 @@ L'instrumentazione ufficiale HTTPX crea lo span client e propaga il contesto W3C
 
 ## Esportazione e consultazione della telemetria
 
-Ogni servizio applicativo registra tutte le trace e scrive in JSON su stdout. In Compose l'handler stdout inoltra gli eventi emessi con `log_event` all'handler OTLP del servizio corrente. Le righe delle librerie intercettate dal logging restano consultabili su stdout. Il Collector riceve i due segnali in HTTP/protobuf. Esporta i log in Elasticsearch e invia le trace a Jaeger, che le salva nello stesso Elasticsearch.
+Ogni servizio applicativo registra tutte le trace e scrive in JSON su stdout. In Compose l'handler stdout inoltra gli eventi emessi con `log_event` all'handler OTLP del servizio corrente. Le righe delle librerie intercettate dal logging restano consultabili su stdout. Il Collector riceve la telemetria in HTTP/protobuf. Esporta i log in Elasticsearch e invia le trace a Jaeger, che le salva nello stesso Elasticsearch.
 
 Quando più servizi condividono un processo, usano lo stesso handler stdout. Un contesto distinto per ogni istanza associa i record al servizio che sta lavorando e al suo exporter OTLP. Il middleware ASGI imposta il contesto a ogni chiamata, perché il server può eseguire il lifespan e le richieste in task separati.
 
-Ogni segnale ha una coda SDK da 256 elementi, un export in background con timeout HTTP di due secondi e fino a cinque secondi di drenaggio fuori dall'event loop. Il lavoro applicativo prosegue con Collector indisponibile. Le code in memoria possono perdere telemetria durante un guasto. I dati già indicizzati sopravvivono alla ricreazione dei container con lo stesso volume Elasticsearch.
+Trace e log usano ciascuno una coda SDK da 256 elementi, un export in background con timeout HTTP di due secondi e fino a cinque secondi di drenaggio fuori dall'event loop. Il lavoro applicativo prosegue con Collector indisponibile. Le code in memoria possono perdere telemetria durante un guasto. I dati già indicizzati sopravvivono alla ricreazione dei container con lo stesso volume Elasticsearch.
 
 Grafana Explore interroga l'indice `lab-application-logs` e mostra il volume dei log per livello usando `SeverityText`. Dal dettaglio di una riga, il link **Apri in Jaeger** usa `TraceId` per aprire la trace. Lo `SpanId` di `processing_failed` individua il consumer che ha registrato il fallimento. [Esperimento di correlazione](esperimenti.md#aprire-una-trace-da-un-log-in-grafana)
+
+### Metriche del worker
+
+Il worker registra le misure con un `MeterProvider` locale e invia aggregati cumulativi via OTLP ogni secondo. Il Collector le espone su `otel-collector:9464` nella rete di Compose. Prometheus esegue lo scrape ogni cinque secondi e conserva i campioni nel proprio volume per sette giorni. Grafana usa il datasource **Metriche del laboratorio** per interrogare le serie. A ogni avvio il worker ottiene un'identità distinta, così Prometheus può calcolare i tassi per istanza prima di sommarli.
+
+Il Collector trasmette il timestamp di inizio delle serie cumulative. Prometheus usa quel timestamp per inserire un punto a zero quando acquisisce una nuova serie. Quando entrambi i punti cadono nella finestra, `rate()` può includere le osservazioni precedenti al primo scrape. [Configurazione della raccolta](../dev/sviluppo.md#configurazione)
+
+| Serie | Significato |
+|---|---|
+| `lab_worker_delivery_latency_seconds` | Dall'invio al callback AMQP, con rete, broker e attesa del callback. Timestamp assenti, invalidi o futuri fanno omettere il campione. |
+| `lab_worker_initial_wait_seconds` | Dal callback all'inizio del primo handler, inclusa la validazione. Viene registrata solo dopo la validazione riuscita del messaggio. |
+| `lab_worker_settlement_duration_seconds` | Dal callback al completamento della chiamata AMQP di ack o reject, inclusi tentativi e attese. |
+| `lab_worker_deliveries_total` | Chiamate AMQP terminate senza errori, con `outcome=ack` o `outcome=reject`. Una riconsegna costituisce una nuova consegna. |
+| `lab_worker_retries_scheduled_total` | Retry pianificati, compresi quelli interrotti durante l'attesa. |
+
+In Prometheus, ogni istogramma è consultabile nelle serie con suffisso `_bucket`, `_sum` e `_count`. Il dashboard usa finestre di un minuto per calcolare media, p95 e tassi di esiti e retry al minuto. La percentuale di rifiuto divide il tasso dei reject per il tasso complessivo di ack e reject quando ci sono esiti nella finestra. Un errore HTTP recuperato incrementa i retry e termina con un ack. Una consegna cancellata prima del settlement o con esito del settlement incerto può aver già prodotto campioni di latenza o attesa iniziale e retry pianificati. Il contatore degli esiti e la durata fino al settlement vengono aggiornati solo dopo una chiamata di ack o reject riuscita. [Esperimento sulle attese](esperimenti.md#confrontare-le-attese-in-grafana)
 
 ## Dove leggere le funzioni implementate
 
@@ -99,6 +118,7 @@ Grafana Explore interroga l'indice `lab-application-logs` e mostra il volume dei
 | [messaging.py](../src/observability_lab/messaging.py) | `build_message` serializza contratto e metadati; `declare_topology` prepara exchange, coda e binding; `open_broker` gestisce le risorse; `Broker.publish` attende conferma e instradamento |
 | [worker.py](../src/observability_lab/worker.py) | `delivery_timing` stima la latenza di consegna. `Worker.start` configura QoS e consumer. `handle_message` arricchisce lo span consumer. `_run_attempts` gestisce slot, validazione e tentativi. `process_check` consulta cache e upstream. `_process_delivery` osserva l'esito e invia ack o reject. `stop` drena i callback e `run_worker` gestisce risorse e segnali |
 | [logging.py](../src/observability_lab/logging.py) | `export_logs` gestisce stdout, export OTLP facoltativo e drenaggio. `EventFormatter` produce JSON. `ServiceLogging` e `ServiceLoggingMiddleware` associano i record al servizio corrente. `log_event` aggiunge esito e campi applicativi |
+| [metrics.py](../src/observability_lab/metrics.py) | `WorkerMetrics` definisce istogrammi e contatori. `export_worker_metrics` gestisce invio periodico e shutdown del provider locale |
 | [http_client.py](../src/observability_lab/http_client.py) | `open_http_client` gestisce client condiviso, timeout e trasporto HTTP instrumentato |
 | [cache.py](../src/observability_lab/cache.py) | `open_result_cache` gestisce il pool Redis; `ResultCache` valida le letture, scrive con TTL e traccia i comandi |
 | [upstream.py](../src/observability_lab/upstream.py) | `create_app` costruisce il simulatore; `lookup` attende e risponde secondo configurazione; `health` verifica il server senza simulare guasti |
@@ -112,7 +132,8 @@ Grafana Explore interroga l'indice `lab-application-logs` e mostra il volume dei
 | [broker_setup.py](../src/observability_lab/broker_setup.py) | Configura la DLQ e verifica l'instradamento della policy effettiva sulla coda di lavoro |
 | [verify_step6.py](../scripts/verify_step6.py) | Verifica recupero, esaurimento, riconsegna dopo interruzione e cache per tentativo |
 | [verify_step7.py](../scripts/verify_step7.py) | Verifica campi indicizzati, query e volume dei log in Grafana, link a Jaeger, persistenza e ripresa dell'export dopo un guasto del Collector |
-| [verify_smoke.py](../scripts/verify_smoke.py) | Segue una richiesta riuscita fino all'ack e verifica il percorso Redis e HTTP, il log in Grafana e la trace Jaeger. Riusa le verifiche dei passi precedenti nel collaudo breve del passo 8 |
+| [verify_step9.py](../scripts/verify_step9.py) | Verifica le metriche visibili da Grafana nei casi di successo, recupero e rifiuto terminale |
+| [verify_smoke.py](../scripts/verify_smoke.py) | Segue una richiesta fino all'ack e verifica il percorso Redis e HTTP, il log, la trace e le metriche |
 
 Per leggere il codice, seguire contratti → API → messaggistica → worker, quindi i [test](../tests/). Questi ultimi mostrano anche i percorsi di errore e i limiti delle garanzie.
 

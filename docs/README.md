@@ -6,7 +6,7 @@ Queste pagine spiegano il sistema realizzato, le scelte implementative e le prov
 
 1. [Architettura](architettura.md): servizi, ciclo di vita e mappa delle funzioni implementate.
 2. [Messaggistica](messaggistica.md): dalla richiesta HTTP all'ack, con contratti, identificativi e gestione degli errori.
-3. [Esperimenti](esperimenti.md) — Leggere le trace batch, confrontare prefetch e concorrenza, osservare la cache, seguire retry, riconsegna e DLQ e aprire una trace da un log in Grafana.
+3. [Esperimenti](esperimenti.md) — Leggere trace, osservare cache e retry, aprire Jaeger da un log e confrontare le attese su molti messaggi in Grafana.
 
 Il [glossario](glossario.md) raccoglie le definizioni per argomento e rimanda alle sezioni della guida che le approfondiscono.
 

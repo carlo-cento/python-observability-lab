@@ -17,6 +17,9 @@ exporters:
     logs_index: lab-application-logs
     mapping:
       allowed_modes: [raw]
+  prometheus:
+    endpoint: 0.0.0.0:9464
+    translation_strategy: UnderscoreEscapingWithSuffixes
 
 service:
   pipelines:
@@ -28,3 +31,6 @@ service:
       receivers: [otlp]
       processors: [batch]
       exporters: [elasticsearch/logs]
+    metrics:
+      receivers: [otlp]
+      exporters: [prometheus]

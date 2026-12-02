@@ -17,6 +17,7 @@ import httpx
 from aio_pika.abc import AbstractIncomingMessage
 from aio_pika.exceptions import ChannelInvalidStateError
 from opentelemetry import trace
+from opentelemetry.metrics import Meter, NoOpMeter
 from opentelemetry.trace import Span, TracerProvider
 from pydantic import ValidationError
 
@@ -25,6 +26,7 @@ from observability_lab.contracts import CheckRequested, CheckResult
 from observability_lab.http_client import open_http_client
 from observability_lab.logging import ServiceLogging, export_logs, log_event
 from observability_lab.messaging import TRANSPORT_ERRORS, Broker, open_broker
+from observability_lab.metrics import WorkerMetrics, export_worker_metrics
 from observability_lab.settings import Settings
 from observability_lab.tracing import (
     create_provider,
@@ -144,12 +146,15 @@ class Worker:
         tasks: Callback in corso da attendere prima di chiudere la connessione.
     """
 
-    def __init__(self, broker: Broker, handler: Handler) -> None:
+    def __init__(
+        self, broker: Broker, handler: Handler, *, meter: Meter | None = None
+    ) -> None:
         """Prepara il consumer senza iniziare ancora a ricevere messaggi.
 
         Args:
             broker: Connessione, canale e coda già aperti da ``open_broker``.
             handler: Elaborazione asincrona da completare prima dell'ack.
+            meter: Strumenti locali per i tempi e gli esiti delle consegne.
         """
         self.broker = broker
         self.handler = handler
@@ -157,6 +162,7 @@ class Worker:
         self.stopping = False
         self.tasks: set[asyncio.Task] = set()
         self._slots = asyncio.Semaphore(broker.settings.worker_concurrency)
+        self._metrics = WorkerMetrics(meter or NoOpMeter(__name__))
 
     async def start(self) -> None:
         """Registra il consumer con prefetch configurabile e conferme manuali."""
@@ -230,6 +236,9 @@ class Worker:
             received_monotonic: Orologio locale per misurare l'attesa dello slot.
         """
         timing = delivery_timing(message.headers.get("sent_at"), received_at)
+        delivery_latency_ms = timing.get("delivery_latency_ms")
+        if isinstance(delivery_latency_ms, float) and delivery_latency_ms >= 0:
+            self._metrics.delivery_latency.record(delivery_latency_ms / 1000)
         span.set_attributes({f"lab.{key}": value for key, value in timing.items()})
         span.add_event("message_received", timestamp=received_at)
         fields = {
@@ -293,6 +302,8 @@ class Worker:
             )
             return
 
+        seconds = (monotonic_ns() - received_monotonic) / 1e9
+        self._metrics.record_settlement(seconds, "ack" if failure is None else "reject")
         if failure is None:
             log_event(logger, "message_acked", "success", **fields)
             span.add_event("message_acked")
@@ -335,10 +346,9 @@ class Worker:
                     except ValidationError as exc:
                         return exc
                     fields["code"] = check.code
-                    consumer.set_attribute(
-                        "lab.worker_wait_ms",
-                        (monotonic_ns() - received_monotonic) / 1e6,
-                    )
+                    wait_ns = monotonic_ns() - received_monotonic
+                    consumer.set_attribute("lab.worker_wait_ms", wait_ns / 1e6)
+                    self._metrics.initial_wait.record(wait_ns / 1e9)
                 else:
                     # L'accesso verifica il canale della singola consegna.
                     _ = message.channel
@@ -369,6 +379,7 @@ class Worker:
             if attempt == max_attempts or not _retryable_failure(failure):
                 return failure
             delay = settings.worker_retry_delay_seconds * attempt
+            self._metrics.retries_scheduled.add(1)
             consumer.add_event(
                 "retry_scheduled",
                 attributes={**attributes, "lab.retry.delay_ms": delay * 1000},
@@ -448,6 +459,7 @@ async def run_worker(
             )
             if tracer_provider is None:
                 await stack.enter_async_context(export_traces(provider, settings))
+            meter = await stack.enter_async_context(export_worker_metrics(settings))
             stack.enter_context(instrument_amqp(provider))
             client = await stack.enter_async_context(
                 open_http_client(settings, tracer_provider=provider)
@@ -461,7 +473,9 @@ async def run_worker(
             broker = await stack.enter_async_context(
                 open_broker(settings, "worker", tracer=tracer)
             )
-            worker = Worker(broker, partial(process_check, client=client, cache=cache))
+            worker = Worker(
+                broker, partial(process_check, client=client, cache=cache), meter=meter
+            )
             try:
                 await worker.start()
                 await stop_event.wait()
