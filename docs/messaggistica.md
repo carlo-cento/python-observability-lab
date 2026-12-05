@@ -10,11 +10,11 @@ L'endpoint applicativo è `POST /checks`, con un body come questo:
 {"codes":["ABC123","XYZ789","ABC123"]}
 ```
 
-`ChecksRequested` richiede da **1 a 20 codici**. Ogni codice deve essere una stringa non vuota dopo il trim degli spazi esterni; non viene convertito in maiuscolo. Lista mancante, vuota o troppo lunga, elementi invalidi, il vecchio body `{"code":"ABC123"}` e campi aggiuntivi producono `422`, prima di qualsiasi pubblicazione. L'intero batch viene validato insieme.
+`ChecksRequested` richiede da **1 a 20 codici**. Ogni codice deve essere una stringa non vuota dopo il trim degli spazi esterni; non viene convertito in maiuscolo. Lista mancante, vuota o troppo lunga, elementi invalidi, il vecchio body `{"code":"ABC123"}` e campi aggiuntivi producono `422`, prima di qualsiasi pubblicazione. L'intero batch viene validato insieme e il campo `detail` della risposta contiene gli errori rilevati.
 
 Una richiesta valida genera un `request_id` condiviso e un `message_id` per ogni posizione, prima di iniziare i publish. Ordine e duplicati sono preservati: i due `ABC123` dell'esempio generano lavori distinti. Un solo codice si invia come `{"codes":["ABC123"]}`.
 
-Le risposte contengono `request_id` e `items`, nell'ordine dell'input. Ogni elemento espone `code`, `message_id` e `status`; soltanto un fallimento o un esito incerto aggiungono `reason`. Per esempio:
+Le risposte di pubblicazione `202` e `503` contengono `request_id` e una lista `items` che segue l'ordine dell'input. Ogni elemento espone `code`, `message_id` e `status`. Il campo `reason` compare in caso di fallimento o esito incerto. La risposta `202` ha questa forma.
 
 ```json
 {
@@ -59,7 +59,9 @@ Il publisher usa `publisher_confirms=True`, `mandatory=True` e `on_return_raises
 
 Il **publisher confirm** è il riscontro del broker alla pubblicazione. Il **consumer ack** è il riscontro inviato dal worker dopo l'elaborazione. Sono momenti distinti: un `202` permette di considerare accettata e instradata la pubblicazione, mentre l'elaborazione può essere ancora in attesa.
 
-`durable` riguarda la topologia, cioè exchange e coda; la persistenza del messaggio riguarda invece il contenuto pubblicato. La persistenza delle prove del laboratorio richiede entrambi, conferma di pubblicazione e conservazione dei dati del broker. Il volume nominato mantiene i dati quando il container viene ricreato; `hostname: rabbitmq` in Compose conserva l'identità del nodo RabbitMQ. Riavvio del broker e ricreazione del container sono due prove separate.
+Le dichiarazioni `durable` conservano exchange e coda al riavvio del broker. RabbitMQ recupera da disco i messaggi persistenti rimasti nella coda durable. Per un messaggio persistente instradato a una coda durable, il confirm positivo attesta che RabbitMQ lo ha scritto su disco. [Publisher confirms in RabbitMQ](https://blog.rabbitmq.com/docs/4.3/confirms#when-will-published-messages-be-confirmed-by-the-broker)
+
+Il volume nominato mantiene i dati quando il container viene ricreato. L'impostazione `hostname: rabbitmq` in Compose conserva l'identità del nodo RabbitMQ. Riavvio del broker e ricreazione del container sono due prove separate.
 
 ## Pubblicazione fallita o incerta
 
@@ -141,9 +143,9 @@ Il worker riprova HTTP `502`, `503` e `504`, i timeout di HTTPX, gli errori di r
 
 Se il canale originale risulta chiuso prima del prossimo tentativo, il worker registra `retry_interrupted` nel log e nello span consumer. Il motivo è `channel_closed` e il numero riportato corrisponde all'ultimo tentativo eseguito. Il callback termina lasciando la consegna senza settlement. Se aio-pika cancella il callback prima del controllo, lo span riporta `processing_cancelled`.
 
-Se il processo o la connessione si interrompono prima del settlement, RabbitMQ può riconsegnare lo stesso messaggio. Il nuovo consumer ha `redelivered=true`, eredita il contesto del producer originale e riparte dal tentativo 1. Ripetute interruzioni possono quindi far eseguire il lavoro più volte. Il budget vive nel callback della singola consegna.
+Se il processo o la connessione si interrompono prima del settlement, RabbitMQ può riconsegnare lo stesso messaggio. La nuova consegna ha `redelivered=true` e riparte dal tentativo 1. Con la propagazione W3C attiva e un `traceparent` valido, il nuovo span consumer è figlio del producer originale. Se il contesto è assente o invalido, il worker avvia una nuova trace. Ripetute interruzioni possono quindi far eseguire il lavoro più volte. Il budget vive nel callback della singola consegna.
 
-Un reject terminale viene instradato alla DLQ `lab.checks.worker.dlq`. Il broker conserva body e identificativi e scrive `x-death` con coda di origine, ragione `rejected` e numero di inoltri. Il log `message_rejected` attesta l'invio del reject. Per verificare l'arrivo, ispezionare la DLQ. Il dead-lettering delle code classiche avviene senza publisher confirm interno, quindi la disponibilità della coda di destinazione è necessaria perché il broker possa conservarvi il messaggio. [Dead-letter exchange in RabbitMQ](https://blog.rabbitmq.com/docs/4.3/dlx)
+Un reject terminale viene instradato alla DLQ `lab.checks.worker.dlq`. Il broker conserva body e identificativi e scrive `x-death` con la coda di origine e il motivo `rejected`. Il campo `count` della voce indica quante volte il messaggio ha subito il dead-lettering da quella coda per quel motivo. Il log `message_rejected` attesta l'invio del reject. Per verificare l'arrivo, ispezionare la DLQ. Il dead-lettering delle code classiche avviene senza publisher confirm interno, quindi la disponibilità della coda di destinazione è necessaria perché il broker possa conservarvi il messaggio. [Dead-letter exchange in RabbitMQ](https://blog.rabbitmq.com/docs/4.3/dlx)
 
 ## Leggere i log
 

@@ -37,9 +37,11 @@ flowchart TB
     prometheus --> metrics_data[("volume nominato<br/>prometheus-data")]
 ```
 
-L'API accetta da 1 a 20 codici per richiesta e pubblica un messaggio per ogni occorrenza. Tutti condividono il request ID e hanno message ID distinti; ordine e duplicati sono preservati. Il worker limita separatamente consegne senza settlement e handler attivi. Prima dell'ack, usa un risultato valido dalla cache oppure consulta upstream. Il risultato è visibile nei log e nelle trace.
+L'API accetta da 1 a 20 codici per richiesta e pubblica un messaggio per ogni occorrenza, nell'ordine ricevuto. Tutti i messaggi condividono il request ID e hanno message ID distinti.
 
-La separazione tra API e worker permette di accettare lavoro anche quando il consumer è fermo: il messaggio può attendere nel broker. La risposta HTTP conferma la pubblicazione accettata e instradata. Il significato delle conferme e degli esiti incerti è spiegato in [messaggistica](messaggistica.md).
+Con i valori predefiniti, RabbitMQ può avere fino a quattro messaggi già consegnati al worker e ancora in attesa di un `ack` o di un `reject` (prefetch). Il worker ne può elaborare fino a due alla volta (concorrenza). Prima dell'ack, usa un risultato valido dalla cache oppure consulta upstream. Il risultato è visibile nei log e nelle trace.
+
+La separazione tra API e worker permette di accettare lavoro anche quando il consumer è fermo, perché il messaggio può attendere nel broker. Il `202` conferma che RabbitMQ ha accettato e instradato tutti i messaggi del batch. Al primo problema di pubblicazione, l'API risponde `503` con lo stato di ogni elemento. [Conferme ed esiti di pubblicazione](messaggistica.md#che-cosa-garantisce-il-202)
 
 ## Processi e risorse condivise
 
@@ -49,7 +51,7 @@ API e worker aprono ciascuno una connessione al broker e riusano canale e topolo
 
 Il worker condivide un `httpx.AsyncClient` e, quando la cache è attiva, un client `redis.asyncio` con il suo pool. Apre le connessioni Redis al primo comando e consulta upstream se la cache è indisponibile. Dopo il drenaggio il worker chiude broker, Redis, HTTP e gli exporter di metriche, trace e log, in quest'ordine. [Avvio mirato dei servizi](../dev/sviluppo.md#avvio-dei-servizi)
 
-Lo stesso ciclo di vita avvia gli exporter OTLP e i thread dei batch processor. L'importazione dei moduli e la costruzione delle app restano inerti. I test delle trace iniettano provider distinti senza sostituire quello globale.
+Le connessioni al broker, gli exporter OTLP e i thread dei batch processor vengono avviati durante il ciclo di vita dei servizi. La costruzione delle app API e upstream configura già il tracing HTTP.
 
 Compose avvia `rabbitmq-init` dopo il controllo di salute di RabbitMQ. L'inizializzatore configura e verifica la DLQ tramite l'API di gestione. API e worker attendono che abbia terminato con successo. Il worker attende anche upstream, il cui `/health` risponde subito. Dopo il primo collegamento AMQP riuscito, `aio-pika.connect_robust` ripristina connessioni e risorse negli stessi processi API e worker.
 
@@ -70,11 +72,13 @@ POST /checks                            SERVER, api
    └─ ... ramo del secondo messaggio
 ```
 
-Le instrumentazioni ufficiali FastAPI, HTTPX e aio-pika gestiscono span di trasporto e propagazione. Il worker aggiunge `process_check` e uno span `CLIENT` per comando Redis tentato, con `db.system.name=redis` e `db.operation.name` uguale a `GET` o `SET`. I due tipi di `GET` si distinguono dagli attributi. Sullo span applicativo, `lab.cache.lookup` indica l'esito della lettura e `lab.cache.store` quello della scrittura tentata. Un hit singolo produce **5 span**, un miss riuscito con scrittura **8** e il fallback con lettura Redis fallita **7**. Con cache disattivata, un batch di N elementi riusciti produce **1 + 5N span**.
+Le instrumentazioni ufficiali FastAPI, HTTPX e aio-pika gestiscono span di trasporto e propagazione. Il worker aggiunge `process_check` e uno span `CLIENT` per comando Redis tentato, con `db.system.name=redis` e `db.operation.name` uguale a `GET` o `SET`. I due tipi di `GET` si distinguono dagli attributi. Sullo span applicativo, `lab.cache.lookup` indica l'esito della lettura e `lab.cache.store` quello della scrittura tentata.
+
+I conteggi seguenti valgono con la propagazione attiva e per i messaggi riusciti al primo tentativo della prima consegna. Per un singolo messaggio, la trace contiene **5 span** con un hit, **8** con un miss seguito da scrittura in Redis e **7** con una lettura Redis fallita seguita da una consultazione HTTP riuscita. Con la cache disattivata, un batch di N messaggi produce **1 + 5N span**, uno per la richiesta HTTP e cinque per messaggio.
 
 Il producer automatico comprende la chiamata di publish e il confirm; l'attesa preliminare del canale resta nello span HTTP, con eventi `publisher_wait_started`, `publisher_ready` e `message_sent` associati al message ID. Il consumer comprende attesa dello slot, handler e settlement. Una relazione parent/child esprime causalità: il consumo può proseguire dopo la fine del producer o iniziare prima del confirm; gli intervalli non devono essere interamente annidati.
 
-Nel retry più span `process_check` sono figli dello stesso consumer. Ciascuno contiene soltanto le operazioni di quel tentativo. Una riconsegna aggiunge un consumer sotto lo stesso producer. La [guida alla messaggistica](messaggistica.md#riconsegna-ed-errori) descrive i casi e gli esiti.
+Nel retry più span `process_check` sono figli dello stesso consumer. Ciascuno contiene soltanto le operazioni di quel tentativo. Con la cache disattivata, un messaggio che riesce al secondo tentativo dopo un `503` produce **9 span**. Il retry aggiunge uno span `process_check` e i due span della seconda consultazione HTTP. Una riconsegna aggiunge un consumer sotto lo stesso producer. La [guida alla messaggistica](messaggistica.md#riconsegna-ed-errori) descrive i casi e gli esiti.
 
 I nomi e gli attributi AMQP sono quelli emessi dall'instrumentazione fissata, inclusi `messaging.message.id` e `messaging.conversation_id`. I collaudi identificano i rami tramite kind, ID e parent, senza dipendere dal nome del producer o consumer. Gli errori prima del publish e i timeout esterni sono registrati nello span HTTP: un producer terminato per cancellazione non è necessariamente marcato come errore dall'instrumentazione ufficiale.
 
@@ -84,7 +88,7 @@ L'instrumentazione ufficiale HTTPX crea lo span client e propaga il contesto W3C
 
 ## Esportazione e consultazione della telemetria
 
-Ogni servizio applicativo registra tutte le trace e scrive in JSON su stdout. In Compose l'handler stdout inoltra gli eventi emessi con `log_event` all'handler OTLP del servizio corrente. Le righe delle librerie intercettate dal logging restano consultabili su stdout. Il Collector riceve la telemetria in HTTP/protobuf. Esporta i log in Elasticsearch e invia le trace a Jaeger, che le salva nello stesso Elasticsearch.
+Ogni servizio applicativo usa il campionamento al 100% per le operazioni instrumentate. Upstream esclude `/health` dal tracing. I servizi scrivono i log in JSON su stdout. In Compose l'handler stdout inoltra gli eventi emessi con `log_event` all'handler OTLP del servizio corrente. Le righe delle librerie intercettate dal logging restano consultabili su stdout. Il Collector riceve la telemetria in HTTP/protobuf. Esporta i log in Elasticsearch e invia le trace a Jaeger, che le salva nello stesso Elasticsearch.
 
 Quando più servizi condividono un processo, usano lo stesso handler stdout. Un contesto distinto per ogni istanza associa i record al servizio che sta lavorando e al suo exporter OTLP. Il middleware ASGI imposta il contesto a ogni chiamata, perché il server può eseguire il lifespan e le richieste in task separati.
 
@@ -136,11 +140,3 @@ In Prometheus, ogni istogramma è consultabile nelle serie con suffisso `_bucket
 | [verify_smoke.py](../scripts/verify_smoke.py) | Segue una richiesta fino all'ack e verifica il percorso Redis e HTTP, il log, la trace e le metriche |
 
 Per leggere il codice, seguire contratti → API → messaggistica → worker, quindi i [test](../tests/). Questi ultimi mostrano anche i percorsi di errore e i limiti delle garanzie.
-
-## Tecnologie già presenti
-
-Il runtime usa Python 3.13, `asyncio`, FastAPI/Uvicorn, Pydantic, `pydantic-settings`, `aio-pika`, `httpx`, `redis.asyncio` e OpenTelemetry. I log usano `logging` standard con un formatter JSON.
-
-Le immagini sono fissate tramite digest e le dipendenze tramite manifest e lockfile. Il [Dockerfile](../Dockerfile) copia il codice e lo installa rispettando `uv.lock`, senza modalità editable; dopo una modifica occorre ricostruire i container.
-
-La [pagina di stato](../dev/stato.md) raccoglie gli esiti dei collaudi per ciascun incremento.

@@ -228,7 +228,9 @@ Per riprodurre il passo 3 sul checkout attuale, eseguire `uv run --locked python
 
 ## Osservare recupero e riconsegna
 
-Con il TTL a zero, impostare `LAB_UPSTREAM_STATUS_CODE=200` e `LAB_UPSTREAM_FAIL_FIRST_REQUESTS=1`, poi ricreare upstream e inviare un solo codice. La prima chiamata riceve `503`, il suo `process_check` termina in errore e il secondo tentativo porta all'ack nella stessa consegna. In Jaeger, i due tentativi sono figli dello stesso consumer. Con TTL di 30 s e un codice nuovo, il primo tentativo fa `GET` Redis e HTTP. Il secondo aggiunge il `SET` dopo il successo. Una richiesta successiva con lo stesso codice osserva un hit.
+Con il TTL a zero, impostare `LAB_UPSTREAM_STATUS_CODE=200` e `LAB_UPSTREAM_FAIL_FIRST_REQUESTS=1`, poi ricreare upstream e inviare un solo codice. La prima chiamata riceve `503`, il suo `process_check` termina in errore e il secondo tentativo porta all'ack nella stessa consegna. In Jaeger, i due tentativi sono figli dello stesso consumer.
+
+Per ripetere la prova con la cache, impostare il TTL a 30 s e ricreare il worker. Ricreare anche upstream con lo stesso scenario per ripristinare il `503` iniziale. Inviare un codice nuovo. Entrambi i tentativi eseguono un `GET` Redis e una chiamata HTTP. Il secondo salva il risultato con `SET` dopo il successo. Dopo l'ack, inviare di nuovo lo stesso codice prima della scadenza per osservare un hit.
 
 In Explore, cercare `TraceId.keyword:"<trace_id>"` per vedere il `lookup_completed` con `503`, `retry_scheduled`, il secondo `lookup_completed` con `200` e `message_acked`. I warning descrivono il primo tentativo. L'ack mostra l'esito della consegna. Confrontarlo con il [rifiuto dopo tre tentativi](#aprire-una-trace-da-un-log-in-grafana).
 
@@ -282,7 +284,9 @@ In Jaeger, seguire i tre rami che partono dallo span del `POST /checks`. Le due 
 
 ## Aprire una trace da un log in Grafana
 
-Usare lo stack del [collaudo da checkout pulito](../dev/sviluppo.md#collaudo-da-checkout-pulito) e la query già stampata dal passo 7. Per eseguire solo questa prova, avviare uno [stack dedicato](../dev/sviluppo.md#avvio-di-uno-stack-dedicato) ed eseguire `uv run --locked python -u scripts/verify_step7.py`. Lo script invia il codice `2026-01-02` con upstream impostato a `503` e cache disattivata, attende il rifiuto dopo tre tentativi e stampa la query e il link Jaeger. Per generare il log manualmente, impostare lo [scenario HTTP](../dev/sviluppo.md#scenario-http-di-upstream) a `503`, disattivare la cache, mantenere tre tentativi e annotare il `message_id` della richiesta.
+Usare la query stampata da `verify_step7.py` durante il [collaudo da checkout pulito](../dev/sviluppo.md#collaudo-da-checkout-pulito). Per avviare direttamente lo script, usare uno [stack dedicato](../dev/sviluppo.md#avvio-di-uno-stack-dedicato) ed eseguire `uv run --locked python -u scripts/verify_step7.py`. Lo script invia il codice `2026-01-02` con upstream impostato a `503` e cache disattivata, lascia il messaggio rifiutato in DLQ dopo tre tentativi e stampa la query e il link Jaeger. Durante il collaudo ricrea anche Elasticsearch e Jaeger conservando i volumi, poi ferma e riavvia il Collector.
+
+Per generare il log manualmente, impostare lo [scenario HTTP](../dev/sviluppo.md#scenario-http-di-upstream) a `503`, disattivare la cache, mantenere tre tentativi e annotare il `message_id` della richiesta.
 
 1. Aprire [Grafana Explore](http://localhost:3000/explore), selezionare `Log del laboratorio` e scegliere il tipo di query **Logs**. Usare la porta Grafana dello stack e un intervallo che includa il collaudo.
 2. Eseguire la query stampata dallo script oppure usare `message_id.keyword:"<message_id>" AND Body.keyword:"processing_failed"` inserendo l'ID del messaggio appena annotato. Deve apparire una riga e il grafico **Logs volume** deve contare un evento al livello `warning`.
